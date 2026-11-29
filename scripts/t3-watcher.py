@@ -22,13 +22,18 @@ import time
 
 CLAUDE_DIR = os.environ.get("CLAUDE_DIR") or os.path.expanduser("~/.claude")
 SPEAKER = os.path.join(CLAUDE_DIR, "scripts", "speak-response.py")
+REPEAT_HOOK = os.path.join(CLAUDE_DIR, "scripts", "repeat-hook.py")
 LOCK_FILE = os.path.join(CLAUDE_DIR, "scripts", ".tts-t3-watch.lock")
 STATE_FILE = os.path.join(CLAUDE_DIR, "tts-t3-state.json")
 T3_DB = os.environ.get("T3_DB") or os.path.expanduser("~/.t3/userdata/statev2.sqlite")
 
-POLL_SECS = 0.5
+POLL_SECS = 0.25
 STREAM_SETTLE_SECS = 4.0
+USER_CMD_WINDOW_SECS = 30.0
 MAX_SEEN_RUNS = 1000
+MAX_SEEN_USER_MSGS = 1000
+
+_USER_CMD_FIRST = {"shh", "hush", "stop", "rr", "repeat", "replay", "recap", "tts"}
 
 _STOP = False
 
@@ -60,25 +65,31 @@ def _open_ro(db_path):
 
 
 def _load_state():
+    """Return (seen_runs_or_None, seen_user_msgs_or_None)."""
     if not os.path.exists(STATE_FILE):
-        return None
+        return None, None
     try:
         with open(STATE_FILE, encoding="utf-8") as f:
             data = json.load(f)
-        seen = data.get("seen_runs")
-        if isinstance(seen, list):
-            return [str(x) for x in seen]
+        seen_runs = data.get("seen_runs")
+        seen_user = data.get("seen_user_msgs")
+        runs = [str(x) for x in seen_runs] if isinstance(seen_runs, list) else []
+        users = [str(x) for x in seen_user] if isinstance(seen_user, list) else None
+        return runs, users
     except (OSError, ValueError):
         pass
-    return []
+    return [], None
 
 
-def _save_state(seen_list):
-    trimmed = seen_list[-MAX_SEEN_RUNS:]
+def _save_state(seen_runs, seen_user_msgs):
     os.makedirs(os.path.dirname(STATE_FILE), exist_ok=True)
     tmp = f"{STATE_FILE}.tmp.{os.getpid()}"
     with open(tmp, "w", encoding="utf-8") as f:
-        json.dump({"seen_runs": trimmed, "updated_at": int(time.time())}, f)
+        json.dump({
+            "seen_runs": seen_runs[-MAX_SEEN_RUNS:],
+            "seen_user_msgs": seen_user_msgs[-MAX_SEEN_USER_MSGS:],
+            "updated_at": int(time.time()),
+        }, f)
     os.replace(tmp, STATE_FILE)
 
 
@@ -92,7 +103,7 @@ def _parse_iso_ts(iso_str):
         return None
 
 
-def _seed_existing(db_path):
+def _seed_existing_runs(db_path):
     con = None
     try:
         con = _open_ro(db_path)
@@ -107,11 +118,10 @@ def _seed_existing(db_path):
             (MAX_SEEN_RUNS,),
         ).fetchall()
         seen = [r[0] for r in reversed(rows) if r and r[0]]
-        _save_state(seen)
         _log(f"cold start: seeded {len(seen)} completed runs")
         return seen
     except sqlite3.Error as exc:
-        _log(f"cold start db error: {exc}")
+        _log(f"cold start runs db error: {exc}")
         return None
     finally:
         if con is not None:
@@ -119,6 +129,70 @@ def _seed_existing(db_path):
                 con.close()
             except sqlite3.Error:
                 pass
+
+
+def _seed_existing_user_msgs(db_path):
+    con = None
+    try:
+        con = _open_ro(db_path)
+        rows = con.execute(
+            """
+            SELECT message_id
+            FROM orchestration_v2_projection_messages
+            WHERE role = 'user'
+            ORDER BY created_at DESC
+            LIMIT ?
+            """,
+            (MAX_SEEN_USER_MSGS,),
+        ).fetchall()
+        seen = [r[0] for r in reversed(rows) if r and r[0]]
+        _log(f"cold start: seeded {len(seen)} user messages")
+        return seen
+    except sqlite3.Error as exc:
+        _log(f"cold start user msgs db error: {exc}")
+        return None
+    finally:
+        if con is not None:
+            try:
+                con.close()
+            except sqlite3.Error:
+                pass
+
+
+def _looks_like_user_cmd(text):
+    words = (text or "").strip().lower().split()
+    return bool(words) and len(words) <= 2 and words[0] in _USER_CMD_FIRST
+
+
+def _run_repeat_hook(thread_id, prompt):
+    if not os.path.exists(REPEAT_HOOK):
+        return
+    env = {
+        k: v for k, v in os.environ.items()
+        if not k.startswith(("CLAUDE_CODE_", "CLAUDE_PROJECT_DIR", "CLAUDE_PID", "T3CODE_"))
+        and k not in ("CLAUDECODE", "AI_AGENT")
+    }
+    env["CLAUDE_DIR"] = CLAUDE_DIR
+    env["T3_DB"] = T3_DB
+    payload = {
+        "prompt": prompt,
+        "session_id": thread_id,
+        "t3_thread_id": thread_id,
+    }
+    try:
+        res = subprocess.run(
+            [sys.executable, REPEAT_HOOK],
+            input=json.dumps(payload, ensure_ascii=False),
+            capture_output=True,
+            text=True,
+            env=env,
+            timeout=20,
+        )
+        if res.returncode == 2:
+            msg = (res.stderr or res.stdout or "").strip()
+            _log(f"user cmd {prompt!r} on {thread_id} -> {msg}")
+    except (OSError, subprocess.SubprocessError) as exc:
+        _log(f"repeat-hook error for {prompt!r}: {exc}")
 
 
 def _deliver(payload):
@@ -148,17 +222,54 @@ def _deliver(payload):
         _log(f"failed to spawn speaker: {exc}")
 
 
-def scan_once(db_path, seen_list):
-    """Check for newly completed top-level T3 runs and deliver each one.
+def scan_once(db_path, seen_runs, seen_user_msgs):
+    """Check for new user voice commands (shh/rr) and newly completed top-level
+    T3 runs, delivering each one.
 
-    Returns (updated_seen_list, delivered_count, deferred_bool).
+    Returns (seen_runs, seen_user_msgs, delivered_count, deferred_bool).
     """
-    seen_set = set(seen_list)
+    seen_set = set(seen_runs)
+    seen_user_set = set(seen_user_msgs)
     delivered = 0
     deferred = False
     con = None
     try:
         con = _open_ro(db_path)
+        now = time.time()
+
+        # 1. Catch user voice commands (`shh`, `hush`, `stop`, `rr ...`) even
+        # for providers whose T3 harness doesn't invoke pre-submit hooks.
+        try:
+            urows = con.execute(
+                """
+                SELECT m.message_id, m.thread_id, m.created_at,
+                       json_extract(m.payload_json, '$.text')
+                FROM orchestration_v2_projection_messages m
+                JOIN orchestration_v2_projection_threads t ON m.thread_id = t.thread_id
+                WHERE m.role = 'user'
+                  AND COALESCE(json_extract(m.payload_json, '$.createdBy'), 'user') = 'user'
+                  AND t.deleted_at IS NULL
+                  AND t.archived_at IS NULL
+                  AND m.thread_id NOT LIKE 'thread:delegated-task:%'
+                  AND json_extract(t.payload_json, '$.lineage.parentThreadId') IS NULL
+                ORDER BY m.created_at DESC
+                LIMIT 30
+                """
+            ).fetchall()
+            new_urows = [r for r in reversed(urows) if r[0] and r[0] not in seen_user_set]
+            for msg_id, thread_id, created_at, text in new_urows:
+                seen_user_msgs.append(msg_id)
+                seen_user_set.add(msg_id)
+                _save_state(seen_runs, seen_user_msgs)
+                msg_ts = _parse_iso_ts(created_at)
+                if msg_ts is not None and (now - msg_ts) > USER_CMD_WINDOW_SECS:
+                    continue
+                if isinstance(text, str) and _looks_like_user_cmd(text):
+                    _run_repeat_hook(thread_id, text)
+        except sqlite3.Error as exc:
+            _log(f"user cmd scan error: {exc}")
+
+        # 2. Deliver newly completed top-level assistant runs.
         projects = {}
         try:
             for pid, name, root in con.execute(
@@ -212,9 +323,9 @@ def scan_once(db_path, seen_list):
                 if txt:
                     final_text = txt
 
-            seen_list.append(run_id)
+            seen_runs.append(run_id)
             seen_set.add(run_id)
-            _save_state(seen_list)
+            _save_state(seen_runs, seen_user_msgs)
 
             if not final_text:
                 continue
@@ -245,7 +356,7 @@ def scan_once(db_path, seen_list):
                 con.close()
             except sqlite3.Error:
                 pass
-    return seen_list, delivered, deferred
+    return seen_runs, seen_user_msgs, delivered, deferred
 
 
 def main():
@@ -262,17 +373,20 @@ def main():
     lock.write(f"{os.getpid()}\n")
     lock.flush()
 
-    seen_list = _load_state()
-    if seen_list is None:
-        if os.path.exists(T3_DB):
-            seen_list = _seed_existing(T3_DB)
-        if seen_list is None:
-            seen_list = []
-            _save_state(seen_list)
+    seen_runs, seen_user_msgs = _load_state()
+    changed = False
+    if seen_runs is None:
+        seen_runs = (_seed_existing_runs(T3_DB) if os.path.exists(T3_DB) else None) or []
+        changed = True
+    if seen_user_msgs is None:
+        seen_user_msgs = (_seed_existing_user_msgs(T3_DB) if os.path.exists(T3_DB) else None) or []
+        changed = True
+    if changed:
+        _save_state(seen_runs, seen_user_msgs)
 
     if once:
         if os.path.exists(T3_DB):
-            scan_once(T3_DB, seen_list)
+            scan_once(T3_DB, seen_runs, seen_user_msgs)
         return 0
 
     last_sig = None
@@ -282,7 +396,7 @@ def main():
         if os.path.exists(T3_DB):
             sig = _db_signature(T3_DB)
             if sig != last_sig or deferred:
-                seen_list, _n, deferred = scan_once(T3_DB, seen_list)
+                seen_runs, seen_user_msgs, _n, deferred = scan_once(T3_DB, seen_runs, seen_user_msgs)
                 last_sig = sig
         time.sleep(POLL_SECS)
     return 0

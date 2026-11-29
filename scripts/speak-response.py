@@ -310,6 +310,12 @@ def resolve_mode(session_id):
     return resolve_setting(session_id, "mode", MODES, "summary")
 
 
+def resolve_fallback(session_id):
+    """Whether `summary` mode falls back to reading raw body text when no
+    🔊 line is present. Default 'off': only explicit 🔊 summaries speak."""
+    return resolve_setting(session_id, "fallback", ("on", "off"), "off")
+
+
 def resolve_collision(session_id):
     return resolve_setting(session_id, "collision", COLLISIONS, "chime")
 
@@ -564,16 +570,32 @@ def _trim(spoken, cap, tail=" — full response is in the terminal."):
     return (cut[:sp] if sp > 0 else cut) + tail
 
 
-def pick_speech(text, mode, cap):
+def _marker_text(line):
+    """If `line` carries a 🔊 spoken-summary marker (even wrapped in light
+    markdown like `- 🔊 ...`, `> 🔊 ...`, or `**🔊 ...**`), return the text
+    after 🔊; otherwise return None."""
+    s = line.strip()
+    if not s:
+        return None
+    s = re.sub(r"^(?:[-*>]+\s*)+", "", s)
+    s = re.sub(r"^(?:\*{1,2}|_{1,2})", "", s).lstrip()
+    if not s.startswith(MARKER):
+        return None
+    return s[len(MARKER):].strip()
+
+
+def pick_speech(text, mode, cap, fallback="off"):
     lines = text.splitlines()
-    marker_line = next((ln.strip() for ln in reversed(lines)
-                        if ln.strip().startswith(MARKER)), None)
+    marker_val = next((v for ln in reversed(lines)
+                       if (v := _marker_text(ln)) is not None), None)
     if mode == "full":
-        body = "\n".join(ln for ln in lines if not ln.strip().startswith(MARKER))
+        body = "\n".join(ln for ln in lines if _marker_text(ln) is None)
         return sanitize(body)  # full is deliberately uncapped
-    if marker_line:
-        return _trim(sanitize(marker_line[len(MARKER):]), cap)
-    return _trim(sanitize(text), cap)
+    if marker_val is not None:
+        return _trim(sanitize(marker_val), cap)
+    if fallback == "on":
+        return _trim(sanitize(text), cap)
+    return ""
 
 
 def rebuild_av_if_stale():
@@ -1045,7 +1067,8 @@ def _all_tab_colors():
 # Every setting the wizard (and /tts) can touch: key -> allowed values.
 # "color" and "int" are validated specially. Keeping this in one place
 # means a caller never has to know the file layout or merge JSON by hand.
-SETTABLE = {"mode": MODES, "collision": COLLISIONS, "chime": ("on", "off"),
+SETTABLE = {"mode": MODES, "fallback": ("on", "off"),
+            "collision": COLLISIONS, "chime": ("on", "off"),
             "focus_speak": ("on", "off"), "menubar": ("on", "off"),
             "notify": ("on", "off"), "raise": RAISES,
             "tab_color": "color", "ask_color": "color",
@@ -1054,7 +1077,8 @@ SETTABLE = {"mode": MODES, "collision": COLLISIONS, "chime": ("on", "off"),
             "ask_follow": ASK_FOLLOWS, "ask_first": ("on", "off"),
             "ask_context": ("on", "off"), "plan": PLAN_READS,
             "voice": "voice", "rate": "rate"}
-DEFAULTS = {"mode": "summary", "collision": "chime", "chime": "on",
+DEFAULTS = {"mode": "summary", "fallback": "off",
+            "collision": "chime", "chime": "on",
             "focus_speak": "on", "menubar": "on", "notify": "on",
             "raise": "off", "tab_color": DEFAULT_TAB_COLOR,
             "ask_color": ASK_TAB_COLOR, "ask_speak": "on",
@@ -3059,7 +3083,8 @@ def deliver_text(session_id, text, project, name=None, tty=None, term=""):
     restore_stale()  # heal any terminal a killed watcher left tinted
     if not text:
         return
-    spoken = pick_speech(text, mode, resolve_summary_cap(session_id, text))
+    spoken = pick_speech(text, mode, resolve_summary_cap(session_id, text),
+                         fallback=resolve_fallback(session_id))
     if not spoken:
         return
     project = project or "unknown"

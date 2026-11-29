@@ -7,6 +7,13 @@ Control the Stop-hook TTS (`~/.claude/scripts/speak-response.py`). Two settings:
 - `summary` — speak only the final 🔊 line, trimmed to the summary length (default)
 - `full` — speak the entire sanitized response (uncapped)
 
+**Fallback** — `fallback` (default `off`, `summary` mode only): what happens when
+a response has no 🔊 line:
+- `off` (default) — stay silent; only explicit 🔊 summaries speak (keeps raw
+  engineering logs, background workers, and short acks out of your ears)
+- `on` — fall back to reading the sanitized response body up to the summary cap
+  (`rr full` always reads the full response on demand regardless of `fallback`)
+
 **Length** — summary character cap (`summary` mode only; `full` is uncapped):
 - **Default is adaptive**: proportional to the turn's sanitized output volume
   (`chars × 0.5`, clamped to `400–2500`) — a big turn earns a longer spoken
@@ -177,6 +184,7 @@ Scope: **this session** by default; add `global` to set the default for all sess
 ## Usage
 
 `/tts <off|summary|full> [global]` — set the mode.
+`/tts fallback <on|off> [global]` — when no 🔊 line is present in `summary` mode: stay silent (`off`, default) or read the sanitized response body (`on`).
 `/tts length <n> [global]` — set the summary character cap (e.g. `/tts length 2000`).
 `/tts collision <chime|follow|hold> [global]` — set the delivery policy.
 `/tts chime <on|off> [global]` — the arrival tone.
@@ -209,7 +217,7 @@ python3 ~/.claude/scripts/speak-response.py --settings [--session <id>]
 python3 ~/.claude/scripts/speak-response.py --set <key> <value> [--session <id>]
 ```
 
-1. Map the first word to a setting key: `collision`→`collision`, `chime`→`chime`,
+1. Map the first word to a setting key: `fallback`→`fallback`, `collision`→`collision`, `chime`→`chime`,
    `length`→`summary_chars`, `color`→`tab_color`, `ask`→`ask_color`,
    `ask-speak`→`ask_speak`, `focus`→`focus_speak`,
    `recap_max`/`recap-max`→`recap_max`, `ask_reads`/`ask-reads`→`ask_reads`,

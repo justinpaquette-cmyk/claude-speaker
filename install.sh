@@ -154,6 +154,21 @@ if [[ "$CHECK" == 1 ]]; then
     fi
   done
   echo
+  if [[ -d "$HOME/.t3/userdata" ]]; then
+    if launchctl list 2>/dev/null | grep -qE '^[0-9]+[[:space:]]+0[[:space:]]+com\.claude-speaker\.t3$'; then
+      printf '  %-28s running\n' "t3-watcher LaunchAgent"
+    else
+      printf '  %-28s NOT RUNNING (re-run install.sh)\n' "t3-watcher LaunchAgent"
+      bad=1
+    fi
+    if [[ -f "$HOME/.t3/userdata/themes/claude-speaker.json" ]]; then
+      printf '  %-28s installed\n' "t3-code sidebar theme"
+    else
+      printf '  %-28s MISSING (re-run install.sh)\n' "t3-code sidebar theme"
+      bad=1
+    fi
+    echo
+  fi
   if [[ "$bad" == 1 ]]; then
     echo "Not clean." >&2
     echo "  DRIFTED  an edit is live that git has never seen. Reconcile it" >&2
@@ -325,13 +340,13 @@ else
   echo "Spoken-summary convention appended to ~/.claude/CLAUDE.md"
 fi
 
-# --- Optional: Cursor repeat/shh hook (~/.cursor/hooks.json) ---
+# --- Optional: Cursor hooks + rule (~/.cursor) ---
 if [[ -d "$HOME/.cursor" ]]; then
   python3 - <<'PY'
 import json, os
 
 path = os.path.expanduser("~/.cursor/hooks.json")
-cmd = "python3 " + os.path.expanduser("~/.claude/scripts/cursor-hook.py")
+base = "python3 " + os.path.expanduser("~/.claude/scripts/cursor-hook.py")
 try:
     with open(path) as f:
         cfg = json.load(f)
@@ -342,31 +357,60 @@ except (OSError, ValueError):
 
 cfg.setdefault("version", 1)
 hooks = cfg.setdefault("hooks", {})
-entries = hooks.setdefault("beforeSubmitPrompt", [])
-replaced = False
-exists = False
-for entry in entries:
-    if isinstance(entry, dict) and "cursor-hook.py" in str(entry.get("command", "")):
-        if entry.get("command") == cmd:
-            exists = True
-        else:
-            entry["command"] = cmd
-            entry.setdefault("timeout", 20)
-            replaced = True
-if not exists and not replaced:
-    entries.append({"command": cmd, "timeout": 20})
-    changed = True
-else:
-    changed = replaced
+changed = False
+
+desired = [
+    ("beforeSubmitPrompt", base, 20),
+    ("afterAgentResponse", f"{base} --after-response", 10),
+    ("stop", f"{base} --stop", 15),
+]
+for event, cmd, timeout in desired:
+    entries = hooks.setdefault(event, [])
+    found = False
+    for entry in entries:
+        if isinstance(entry, dict) and "cursor-hook.py" in str(entry.get("command", "")):
+            if entry.get("command") != cmd:
+                entry["command"] = cmd
+                entry.setdefault("timeout", timeout)
+                changed = True
+            found = True
+            break
+    if not found:
+        entries.append({"command": cmd, "timeout": timeout})
+        changed = True
 
 if changed:
     with open(path, "w") as f:
         json.dump(cfg, f, indent=2)
         f.write("\n")
-    print("Cursor beforeSubmitPrompt hook registered in ~/.cursor/hooks.json")
+    print("Cursor hooks (beforeSubmitPrompt, afterAgentResponse, stop) registered in ~/.cursor/hooks.json")
 else:
-    print("Cursor beforeSubmitPrompt hook already registered — leaving it as it is")
+    print("Cursor hooks already registered — leaving them as they are")
 PY
+
+  mkdir -p "$HOME/.cursor/rules"
+  CURSOR_RULE="$HOME/.cursor/rules/claude-speaker.mdc"
+  if [[ ! -f "$CURSOR_RULE" ]]; then
+    {
+      printf -- "---\ndescription: Spoken one-line summary convention for claude-speaker\nalwaysApply: true\n---\n"
+      cat "$REPO_DIR/claude-md-snippet.md"
+    } > "$CURSOR_RULE"
+    echo "Installed Cursor spoken-summary rule at $CURSOR_RULE"
+  else
+    echo "Cursor spoken-summary rule already present at $CURSOR_RULE"
+  fi
+fi
+
+# --- Optional: Codex spoken-summary convention (~/.codex/AGENTS.md) ---
+if [[ -d "$HOME/.codex" ]]; then
+  CODEX_MD="$HOME/.codex/AGENTS.md"
+  touch "$CODEX_MD"
+  if grep -qF "## Spoken Summary (TTS)" "$CODEX_MD"; then
+    echo "Spoken-summary convention already in ~/.codex/AGENTS.md"
+  else
+    cat "$REPO_DIR/claude-md-snippet.md" >> "$CODEX_MD"
+    echo "Spoken-summary convention appended to ~/.codex/AGENTS.md"
+  fi
 fi
 
 # --- Optional: Antigravity / Gemini hooks (~/.gemini) ---
@@ -495,7 +539,16 @@ PY
 
   # 2. Install & load the T3 watcher LaunchAgent (zero-CPU idle poll of statev2.sqlite).
   mkdir -p "$HOME/Library/LaunchAgents"
-  PYTHON3_BIN="$(command -v python3 || echo /usr/bin/python3)"
+  # Prefer stable system Python over any active virtualenv so the LaunchAgent
+  # never breaks when a temporary venv is removed.
+  PYTHON3_BIN=""
+  for cand in /usr/bin/python3 /opt/homebrew/bin/python3 /usr/local/bin/python3; do
+    if [[ -x "$cand" ]]; then
+      PYTHON3_BIN="$cand"
+      break
+    fi
+  done
+  [[ -n "$PYTHON3_BIN" ]] || PYTHON3_BIN="$(command -v python3 || echo /usr/bin/python3)"
   T3_PLIST="$HOME/Library/LaunchAgents/com.claude-speaker.t3.plist"
   UID_NUM="$(id -u)"
 
@@ -531,6 +584,11 @@ PY
 PLIST
 
   launchctl bootout "gui/$UID_NUM/com.claude-speaker.t3" 2>/dev/null || true
+  # Let the old watcher finish releasing its flock before bootstrapping.
+  for _ in 1 2 3 4 5 6; do
+    pgrep -qf 't3-watcher\.py' || break
+    sleep 0.25
+  done
   if launchctl bootstrap "gui/$UID_NUM" "$T3_PLIST" 2>/dev/null; then
     echo "Loaded LaunchAgent com.claude-speaker.t3 (watches T3 Code turns across all providers)"
   else

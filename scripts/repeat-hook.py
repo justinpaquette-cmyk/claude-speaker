@@ -123,6 +123,20 @@ def stop_speaking():
         os.kill(pid, 15)
     except (OSError, ValueError):
         return "repeat: nothing is speaking"
+    try:
+        import time
+        for _ in range(10):
+            try:
+                os.kill(pid, 0)
+            except OSError:
+                break
+            time.sleep(0.03)
+        module = speaker_module()
+        module.restore_stale()
+        if not module.pending_by_tty():
+            module.badge(None)
+    except Exception:
+        pass
     return "repeat: stopped"
 
 
@@ -140,14 +154,17 @@ def _clean_prompt(raw):
     return text.strip()
 
 
-def _t3_thread_context(module):
-    """If running inside T3 Code, return (thread_id, title, last_assistant_text)."""
-    if not module._in_t3_code():
-        return None, None, None
-    target = module.t3_focused_thread()
-    if not target or not target.startswith("t3:"):
-        return None, None, None
-    tid = target[3:]
+def _t3_thread_context(module, thread_id=None):
+    """If running inside T3 Code (or given an explicit T3 thread_id),
+    return (thread_id, title, last_assistant_text)."""
+    tid = thread_id
+    if not tid:
+        if not module._in_t3_code():
+            return None, None, None
+        target = module.t3_focused_thread()
+        if not target or not target.startswith("t3:"):
+            return None, None, None
+        tid = target[3:]
     if not os.path.exists(module.T3_DB):
         return tid, None, None
     import sqlite3
@@ -197,7 +214,8 @@ def replay_turn(payload, kind):
         module = speaker_module()
     except (OSError, ValueError, ImportError, AttributeError) as exc:
         return f"repeat: could not load speaker module ({exc})"
-    t3_tid, t3_title, t3_text = _t3_thread_context(module)
+    t3_tid, t3_title, t3_text = _t3_thread_context(
+        module, thread_id=payload.get("t3_thread_id"))
     text = t3_text
     if not text:
         transcript = payload.get("transcript_path")
@@ -216,7 +234,8 @@ def replay_turn(payload, kind):
     else:
         target = "full"
     spoken = module.pick_speech(
-        text, target, module.resolve_summary_cap(session_id, text))
+        text, target, module.resolve_summary_cap(session_id, text),
+        fallback="on")
     if not spoken:
         return "repeat: nothing to say"
     title = t3_title or module.session_name(session_id)
@@ -309,8 +328,10 @@ def main():
     if kind in ("full", "inverse"):
         print(replay_turn(payload, kind), file=sys.stderr)
         return 2
-    session_id = payload.get("session_id")
-    if os.environ.get("T3CODE_DESKTOP_HOST_SCOPE") or os.environ.get("__CFBundleIdentifier") == "com.t3tools.t3code":
+    session_id = payload.get("t3_thread_id") or payload.get("session_id")
+    if not payload.get("t3_thread_id") and (
+            os.environ.get("T3CODE_DESKTOP_HOST_SCOPE")
+            or os.environ.get("__CFBundleIdentifier") == "com.t3tools.t3code"):
         try:
             module = speaker_module()
             t3_tid, _, _ = _t3_thread_context(module)

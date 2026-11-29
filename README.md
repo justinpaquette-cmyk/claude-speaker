@@ -118,6 +118,7 @@ Detection uses a tiny compiled helper (`scripts/av-status.c`) reading the same C
 | `/tts-wizard` | **Guided tour** — every feature with your current setting, configured from menus |
 | `/tts` | Report current settings |
 | `/tts <off\|summary\|full>` | What gets spoken — nothing, the 🔊 line, or the whole response |
+| `/tts fallback <on\|off>` | When a turn has no 🔊 line in `summary` mode: stay silent (`off`, default) or read the sanitized response body (`on`) |
 | `/tts collision <chime\|follow\|hold>` | When it speaks (table above) |
 | `/tts focus <on\|off>` | Read out when you click into a waiting terminal |
 | `/tts color <color\|off>` | Speaking tint — `red` `orange` `yellow` `green` `blue` `purple` or `#rrggbb` |
@@ -207,14 +208,17 @@ CLAUDE_DIR=/tmp/iso python3 scripts/tts-recap.py --status
 - The 🔊 convention lives in `~/.claude/CLAUDE.md`. Tweak the wording there to change how summaries sound.
 - Summary length is adaptive by default: it scales with how much the turn actually produced, so a big multi-step turn earns a longer readout and a one-liner stays short.
 
-## T3 Code (Claude, Cursor, Gemini / Antigravity)
+## Multi-Agent & T3 Code Support (Claude, Cursor, Gemini / Antigravity, Codex)
 
-`install.sh` auto-detects `~/.t3/userdata`, `~/.cursor`, and `~/.gemini` and wires everything up alongside Terminal.app / iTerm2 — sharing the same voice lock, call silence, `hold` mode, and queue.
+`install.sh` auto-detects `~/.t3/userdata`, `~/.cursor`, `~/.gemini`, and `~/.codex` and wires everything up alongside Terminal.app / iTerm2 — sharing one voice lock, call silence, `hold` mode, and queue.
 
-- **Universal watcher (`scripts/t3-watcher.py`):** runs as LaunchAgent `com.claude-speaker.t3` and watches `~/.t3/userdata/statev2.sqlite` (zero-CPU idle `stat()` polling). Speaks completed top-level turns across **every** T3 provider (Claude, Cursor, Antigravity/Gemini, Codex), announces real T3 thread titles, and skips delegated subagent threads.
+- **T3 Code universal watcher (`scripts/t3-watcher.py`):** runs as LaunchAgent `com.claude-speaker.t3` and watches `~/.t3/userdata/statev2.sqlite` (zero-CPU idle `stat()` polling). Speaks completed top-level turns across **every** T3 provider (Claude, Cursor, Antigravity/Gemini, Codex), announces real T3 thread titles, and skips delegated subagent threads.
 - **Instant click-to-talk:** focus tracking reads T3's `opens.openedAt` timestamp, so clicking a waiting thread in the sidebar speaks immediately instead of waiting for activity — and background threads stay silent until you focus them.
 - **Live sidebar thread colors:** installs the minimal `Claude Speaker` theme (`~/.t3/userdata/themes/claude-speaker.json`) and dynamically injects `[data-thread-item*="<id>"]` CSS — **blue** while speaking, **green → yellow (30s) → red (5m)** while waiting, cleared once heard. If you already use a custom T3 theme, select **Claude Speaker** in T3 Settings to enable row tints.
-- **Free `rr` / `rr full` / `shh` hooks:** wired across Claude (`~/.claude/settings.json`), Cursor (`~/.cursor/hooks.json` via `scripts/cursor-hook.py`), and Antigravity/Gemini (`~/.gemini/config/hooks.json` via `scripts/agy-hook.py`), stripping T3 XML wrappers and reading `rr full` / `rr inverse` straight from `statev2.sqlite`.
+- **Universal `shh` / `rr` / `rr full`:** wired via zero-token pre-submit hooks in Claude (`~/.claude/settings.json`), Cursor (`~/.cursor/hooks.json` via `scripts/cursor-hook.py`), and Antigravity/Gemini (`~/.gemini/config/hooks.json` via `scripts/agy-hook.py`) **plus** a universal T3 SQLite command watcher inside `t3-watcher.py` — so `shh` stops the voice immediately and `rr` / `rr full` replay even in providers whose T3 harness doesn't invoke pre-submit hooks.
+- **Standalone Cursor IDE / CLI:** `scripts/cursor-hook.py` hooks `beforeSubmitPrompt`, `afterAgentResponse`, and `stop` in `~/.cursor/hooks.json` (automatically yielding inside T3 Code so turns never double-speak), and installs `~/.cursor/rules/claude-speaker.mdc` (for Cursor IDE global rules across projects, you can also paste `claude-md-snippet.md` into **Customize → Rules → User Rules**).
+- **Codex & Antigravity / Gemini:** appends the `🔊` spoken-summary convention to `~/.codex/AGENTS.md` and `~/.gemini/GEMINI.md` and links T3's Antigravity provider configs automatically.
+- **Summary-only by default (`fallback off`):** in `summary` mode, turns without an explicit `🔊` line stay silent rather than reading raw engineering prose out loud. Run `/tts fallback on [global]` if you want non-`🔊` turns read out, or type `rr full` any time to hear the full response on demand.
 
 ## Requirements
 
@@ -233,6 +237,7 @@ rm -f ~/Library/LaunchAgents/com.claude-speaker.t3.plist \
    ~/.claude/tts-badge.txt ~/.claude/tts-t3-state.json \
    ~/.claude/commands/tts.md ~/.claude/commands/tts-wizard.md \
    ~/.claude/commands/spoken-recap.md \
+   ~/.cursor/rules/claude-speaker.mdc \
    ~/.claude/tts-state.json ~/.claude/tts-queue.jsonl
 rm -rf ~/.claude/tts-sessions ~/.claude/tts-tabcolor ~/.claude/tts-asking
 ```
