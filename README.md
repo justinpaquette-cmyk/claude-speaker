@@ -15,7 +15,7 @@ git clone https://github.com/justinpaquette-cmyk/claude-speaker.git && cd claude
 
 Restart your Claude Code sessions and you're done — the next response speaks. One command, no config, no account, nothing to sign up for. Run **`/tts-wizard`** any time to see every feature with your current setting beside it and change it from a menu.
 
-*(The installer is idempotent and merge-safe: three scripts into `~/.claude/scripts/`, three slash commands into `~/.claude/commands/`, two small compiled helpers, and four hooks added to your existing `settings.json` without touching anything else. An installed file you'd edited by hand is backed up to `<name>.bak-<timestamp>` rather than overwritten.)*
+*(The installer is idempotent and merge-safe: six scripts into `~/.claude/scripts/`, three slash commands into `~/.claude/commands/`, two small compiled helpers, and hooks added to your existing `settings.json` without touching anything else. If T3 Code, Cursor, or Antigravity/Gemini are present on your machine, it wires them up automatically too. An installed file you'd edited by hand is backed up to `<name>.bak-<timestamp>` rather than overwritten.)*
 
 ## What you get
 
@@ -207,6 +207,15 @@ CLAUDE_DIR=/tmp/iso python3 scripts/tts-recap.py --status
 - The 🔊 convention lives in `~/.claude/CLAUDE.md`. Tweak the wording there to change how summaries sound.
 - Summary length is adaptive by default: it scales with how much the turn actually produced, so a big multi-step turn earns a longer readout and a one-liner stays short.
 
+## T3 Code (Claude, Cursor, Gemini / Antigravity)
+
+`install.sh` auto-detects `~/.t3/userdata`, `~/.cursor`, and `~/.gemini` and wires everything up alongside Terminal.app / iTerm2 — sharing the same voice lock, call silence, `hold` mode, and queue.
+
+- **Universal watcher (`scripts/t3-watcher.py`):** runs as LaunchAgent `com.claude-speaker.t3` and watches `~/.t3/userdata/statev2.sqlite` (zero-CPU idle `stat()` polling). Speaks completed top-level turns across **every** T3 provider (Claude, Cursor, Antigravity/Gemini, Codex), announces real T3 thread titles, and skips delegated subagent threads.
+- **Instant click-to-talk:** focus tracking reads T3's `opens.openedAt` timestamp, so clicking a waiting thread in the sidebar speaks immediately instead of waiting for activity — and background threads stay silent until you focus them.
+- **Live sidebar thread colors:** installs the minimal `Claude Speaker` theme (`~/.t3/userdata/themes/claude-speaker.json`) and dynamically injects `[data-thread-item*="<id>"]` CSS — **blue** while speaking, **green → yellow (30s) → red (5m)** while waiting, cleared once heard. If you already use a custom T3 theme, select **Claude Speaker** in T3 Settings to enable row tints.
+- **Free `rr` / `rr full` / `shh` hooks:** wired across Claude (`~/.claude/settings.json`), Cursor (`~/.cursor/hooks.json` via `scripts/cursor-hook.py`), and Antigravity/Gemini (`~/.gemini/config/hooks.json` via `scripts/agy-hook.py`), stripping T3 XML wrappers and reading `rr full` / `rr inverse` straight from `statev2.sqlite`.
+
 ## Requirements
 
 macOS (uses `/usr/bin/say` and `afplay`), Claude Code, Python 3. Xcode Command Line Tools for the two optional compiled helpers — without them, call-detection and the menu-bar item are skipped and everything else works.
@@ -214,16 +223,21 @@ macOS (uses `/usr/bin/say` and `afplay`), Claude Code, Python 3. Xcode Command L
 ## Uninstall
 
 ```bash
-rm ~/.claude/scripts/speak-response.py ~/.claude/scripts/tts-recap.py \
-   ~/.claude/scripts/repeat-hook.py ~/.claude/scripts/av-status \
-   ~/.claude/scripts/speaking-badge ~/.claude/tts-badge.txt \
+launchctl bootout "gui/$(id -u)/com.claude-speaker.t3" 2>/dev/null || true
+rm -f ~/Library/LaunchAgents/com.claude-speaker.t3.plist \
+   ~/.t3/userdata/themes/claude-speaker.json \
+   ~/.claude/scripts/speak-response.py ~/.claude/scripts/tts-recap.py \
+   ~/.claude/scripts/repeat-hook.py ~/.claude/scripts/t3-watcher.py \
+   ~/.claude/scripts/cursor-hook.py ~/.claude/scripts/agy-hook.py \
+   ~/.claude/scripts/av-status ~/.claude/scripts/speaking-badge \
+   ~/.claude/tts-badge.txt ~/.claude/tts-t3-state.json \
    ~/.claude/commands/tts.md ~/.claude/commands/tts-wizard.md \
    ~/.claude/commands/spoken-recap.md \
    ~/.claude/tts-state.json ~/.claude/tts-queue.jsonl
 rm -rf ~/.claude/tts-sessions ~/.claude/tts-tabcolor ~/.claude/tts-asking
 ```
 
-Then remove the four entries that run these scripts from `~/.claude/settings.json` (or via `/hooks`) — one each under `Stop`, `UserPromptSubmit`, `PreToolUse` and `PostToolUse` — and the "Spoken Summary (TTS)" section from `~/.claude/CLAUDE.md`.
+Then remove the hook entries from `~/.claude/settings.json` (and `~/.cursor/hooks.json` / `~/.gemini/config/hooks.json` if installed) and the "Spoken Summary (TTS)" section from `~/.claude/CLAUDE.md` (and `~/.gemini/GEMINI.md`).
 
 ## License
 

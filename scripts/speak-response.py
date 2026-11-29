@@ -119,9 +119,21 @@ import json
 import os
 import re
 import signal
+import sqlite3
 import subprocess
 import sys
 import time
+
+# The watcher outlives the session whose hook spawned it, and its osascript
+# calls launch Terminal.app when it isn't running, handing that session's
+# identity (CLAUDE_CODE_SESSION_ID, CLAUDE_CODE_CHILD_SESSION, ...) to every
+# shell Terminal opens. A claude started there thinks it is a child session,
+# writes no transcript, and this hook goes silent for it. Nothing here reads
+# those vars, so drop them before anything is spawned.
+for _k in [k for k in os.environ
+           if k.startswith(("CLAUDE_CODE_", "CLAUDE_PROJECT_DIR", "CLAUDE_PID"))
+           or k in ("CLAUDECODE", "AI_AGENT")]:
+    del os.environ[_k]
 
 # Every path below hangs off this, so pointing CLAUDE_DIR at a temp dir
 # gives you a complete, isolated instance: its own queue, state, tints,
@@ -149,6 +161,10 @@ AV_SOURCE = os.path.join(os.path.dirname(os.path.realpath(__file__)),
 AV_BUILD = ["cc", "-O2", "-o", None, AV_SOURCE, "-framework", "CoreAudio",
             "-framework", "CoreMediaIO", "-framework", "CoreFoundation"]
 DRAIN_LOCK = os.path.join(CLAUDE_DIR, "scripts", ".tts-drain.lock")
+T3_WATCH_LOCK = os.path.join(CLAUDE_DIR, "scripts", ".tts-t3-watch.lock")
+T3_DB = os.environ.get("T3_DB") or os.path.expanduser("~/.t3/userdata/statev2.sqlite")
+T3_THEME_FILE = os.environ.get("T3_THEME_FILE") or os.path.expanduser("~/.t3/userdata/themes/claude-speaker.json")
+T3_BUNDLE_ID = "com.t3tools.t3code"
 TABCOLOR_DIR = os.path.join(CLAUDE_DIR, "tts-tabcolor")
 ASKING_DIR = os.path.join(CLAUDE_DIR, "tts-asking")
 # Speaking tint. Dark enough that white terminal text stays readable.
@@ -451,6 +467,12 @@ def last_assistant_text(transcript_path):
                 entry = json.loads(line)
             except json.JSONDecodeError:
                 continue
+            if entry.get("type") == "PLANNER_RESPONSE":
+                c = entry.get("content")
+                if isinstance(c, str) and c.strip():
+                    text = c
+                    n += 1
+                continue
             if entry.get("type") != "assistant":
                 continue
             content = (entry.get("message") or {}).get("content") or []
@@ -517,6 +539,9 @@ def fresh_assistant_text(transcript_path, session_id):
 def sanitize(text):
     # Drop fenced code blocks entirely.
     text = re.sub(r"```.*?```", " ", text, flags=re.DOTALL)
+    # Drop HTML footnotes (e.g. T3/context status footers) and simple tags.
+    text = re.sub(r"<sub\b[^>]*>.*?</sub>", " ", text, flags=re.DOTALL | re.IGNORECASE)
+    text = re.sub(r"</?[a-zA-Z][^>]*>", " ", text)
     # Drop table rows and horizontal rules.
     lines = [ln for ln in text.splitlines()
              if not ln.lstrip().startswith("|") and not re.fullmatch(r"\s*[-*_]{3,}\s*", ln)]
@@ -821,6 +846,10 @@ def owning_tty_pid():
     itself is spawned without one). That pid is the session's own — an ask
     marker holds it so a killed session can never strand a tinted tab.
     (None, None) if there is no tty."""
+    env_tty = os.environ.get("CLAUDE_SPEAKER_TTY")
+    if env_tty:
+        env_pid = os.environ.get("CLAUDE_SPEAKER_OWNER_PID")
+        return env_tty, (int(env_pid) if env_pid and env_pid.isdigit() else None)
     pid = os.getpid()
     for _ in range(10):
         try:
@@ -1169,7 +1198,84 @@ def check_raise():
 
 
 def _tabcolor_path(tty):
+    if is_t3_target(tty):
+        return os.path.join(TABCOLOR_DIR, "t3_" + tty[3:] + ".json")
     return os.path.join(TABCOLOR_DIR, os.path.basename(tty) + ".json")
+
+
+def _tty_from_tabcolor_fn(fn):
+    stem = fn[:-len(".json")]
+    if stem.startswith("t3_"):
+        return "t3:" + stem[3:]
+    return "/dev/" + stem
+
+
+_T3_ACCENT_MAP = {
+    (0, 77, 26): "#22c55e",   # green (waiting)
+    (77, 77, 0): "#eab308",   # yellow (waiting 30s+)
+    (85, 0, 0): "#ef4444",    # red (waiting 5m+)
+    (0, 48, 77): "#38bdf8",   # blue (speaking)
+    (85, 51, 0): "#f97316",   # orange
+    (61, 0, 85): "#a855f7",   # purple (asking)
+}
+
+
+def _sync_t3_theme():
+    """Regenerate ~/.t3/userdata/themes/claude-speaker.json CSS for all live T3 thread tints.
+
+    T3 Code watches its themesDir with fs.watch (100ms debounce) and applies CSS live.
+    Only writes when the theme file already exists and the CSS actually changed.
+    """
+    if not os.path.exists(T3_THEME_FILE):
+        return False
+    rules = ["/* claude-speaker dynamic thread tints */"]
+    try:
+        files = sorted(os.listdir(TABCOLOR_DIR))
+    except OSError:
+        files = []
+    for fn in files:
+        if not (fn.startswith("t3_") and fn.endswith(".json")):
+            continue
+        tid = fn[3:-len(".json")]
+        if not re.fullmatch(r"[A-Za-z0-9._:-]+", tid):
+            continue
+        try:
+            with open(os.path.join(TABCOLOR_DIR, fn)) as f:
+                rec = json.load(f)
+        except (OSError, ValueError):
+            continue
+        rgb = rec.get("shown")
+        if not (isinstance(rgb, list) and len(rgb) == 3):
+            continue
+        r, g, b = int(rgb[0]), int(rgb[1]), int(rgb[2])
+        accent = _T3_ACCENT_MAP.get((r, g, b), f"#{min(255, r*3):02x}{min(255, g*3):02x}{min(255, b*3):02x}")
+        alpha = "0.62" if rec.get("state") == "speaking" else "0.52"
+        rules.append(
+            f'[data-thread-item*="{tid}"] {{ '
+            f'background-color: rgba({r}, {g}, {b}, {alpha}) !important; '
+            f'border-radius: 6px !important; '
+            f'box-shadow: inset 3px 0 0 {accent} !important; }}\n'
+            f'[data-thread-item*="{tid}"] > * {{ background-color: transparent !important; }}'
+        )
+    css = "\n".join(rules)
+    try:
+        with open(T3_THEME_FILE, encoding="utf-8") as f:
+            theme = json.load(f)
+    except (OSError, ValueError):
+        return False
+    if not isinstance(theme, dict):
+        return False
+    if theme.get("css") == css:
+        return True
+    theme["css"] = css
+    try:
+        tmp = f"{T3_THEME_FILE}.tmp.{os.getpid()}"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(theme, f, indent=2)
+        os.replace(tmp, T3_THEME_FILE)
+        return True
+    except OSError:
+        return False
 
 
 def tint_start(tty, term, rgb, say_pid, state="speaking"):
@@ -1184,6 +1290,17 @@ def tint_start(tty, term, rgb, say_pid, state="speaking"):
     """
     if not tty or not rgb or not term:
         return False
+    if is_t3_target(tty):
+        if not os.path.exists(T3_THEME_FILE):
+            return False
+        try:
+            os.makedirs(TABCOLOR_DIR, exist_ok=True)
+            with open(_tabcolor_path(tty), "w") as f:
+                json.dump({"term": "T3Code", "restore": None, "pid": say_pid,
+                           "state": state, "shown": list(rgb)}, f)
+        except OSError:
+            return False
+        return _sync_t3_theme()
     saved = _read_restore(tty)
     # Already tinted (stale flash): keep the ORIGINAL color, not the tint.
     original = saved.get("restore") if saved else (
@@ -1224,6 +1341,13 @@ def tint_stop(tty):
     dropping the record on a failed repaint is what strands a tab red
     forever — nothing left to say what color it should have been.
     """
+    if is_t3_target(tty):
+        try:
+            os.remove(_tabcolor_path(tty))
+        except OSError:
+            pass
+        _sync_t3_theme()
+        return True
     rec = _read_restore(tty)
     if not rec:
         return True
@@ -1998,7 +2122,7 @@ def _asking_tints():
     ttys = []
     for fn in files:
         if fn.endswith(".json"):
-            tty = "/dev/" + fn[:-len(".json")]
+            tty = _tty_from_tabcolor_fn(fn)
             if (_read_restore(tty) or {}).get("state") == "asking":
                 ttys.append(tty)
     return ttys
@@ -2034,7 +2158,7 @@ def restore_stale():
     for fn in files:
         if not fn.endswith(".json"):
             continue
-        tty = "/dev/" + fn[:-len(".json")]
+        tty = _tty_from_tabcolor_fn(fn)
         rec = _read_restore(tty) or {}
         if rec.get("state") == "asking":
             if tty not in asking:
@@ -2123,6 +2247,118 @@ def live_ttys():
     return names
 
 
+def is_t3_target(tty):
+    return bool(tty and tty.startswith("t3:"))
+
+
+def _in_t3_code():
+    return bool(os.environ.get("T3CODE_DESKTOP_HOST_SCOPE")
+                or os.environ.get("__CFBundleIdentifier") == T3_BUNDLE_ID)
+
+
+def _t3_watcher_alive():
+    """True if t3-watcher.py currently holds T3_WATCH_LOCK."""
+    if not os.path.exists(T3_WATCH_LOCK):
+        return False
+    try:
+        with open(T3_WATCH_LOCK, "r+") as f:
+            try:
+                fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError:
+                return True
+            fcntl.flock(f, fcntl.LOCK_UN)
+            return False
+    except OSError:
+        return False
+
+
+def _frontmost_bundle_id():
+    """Bundle ID of the frontmost macOS app via lsappinfo (no Accessibility needed)."""
+    try:
+        front = subprocess.run(["/usr/bin/lsappinfo", "front"],
+                               capture_output=True, text=True, timeout=2).stdout.strip()
+        if not front:
+            return None
+        info = subprocess.run(["/usr/bin/lsappinfo", "info", "-only", "bundleid", front],
+                              capture_output=True, text=True, timeout=2).stdout
+        m = re.search(r'"CFBundleIdentifier"\s*=\s*"([^"]+)"', info)
+        return m.group(1) if m else None
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
+def t3_focused_thread():
+    """Virtual target 't3:<thread_id>' of the most recently opened T3 Code thread, or None.
+
+    Uses `opens.openedAt` (updated immediately on sidebar click) rather than
+    `lastVisitedAt` (which T3 sets to the thread's updatedAt, so clicking an
+    older waiting thread wouldn't outrank a newer thread until you sent a message).
+    """
+    if not os.path.exists(T3_DB):
+        return None
+    con = None
+    try:
+        con = sqlite3.connect(f"file:{T3_DB}?mode=ro", uri=True, timeout=1.0)
+        row = con.execute(
+            """
+            SELECT thread_id
+            FROM orchestration_v2_projection_threads
+            WHERE deleted_at IS NULL AND archived_at IS NULL
+              AND json_extract(payload_json, '$.lineage.parentThreadId') IS NULL
+              AND json_extract(payload_json, '$.opens.openedAt') IS NOT NULL
+            ORDER BY CAST(json_extract(payload_json, '$.opens.openedAt') AS INTEGER) DESC
+            LIMIT 1
+            """
+        ).fetchone()
+        if not row:
+            row = con.execute(
+                """
+                SELECT thread_id
+                FROM orchestration_v2_projection_threads
+                WHERE deleted_at IS NULL AND archived_at IS NULL
+                  AND json_extract(payload_json, '$.lineage.parentThreadId') IS NULL
+                  AND json_extract(payload_json, '$.lastVisitedAt') IS NOT NULL
+                ORDER BY json_extract(payload_json, '$.lastVisitedAt') DESC
+                LIMIT 1
+                """
+            ).fetchone()
+        return f"t3:{row[0]}" if row and row[0] else None
+    except sqlite3.Error:
+        return None
+    finally:
+        if con is not None:
+            try:
+                con.close()
+            except sqlite3.Error:
+                pass
+
+
+def live_t3_threads():
+    """Set of live top-level T3 thread IDs, or None if T3_DB cannot be read."""
+    if not os.path.exists(T3_DB):
+        return None
+    con = None
+    try:
+        con = sqlite3.connect(f"file:{T3_DB}?mode=ro", uri=True, timeout=1.0)
+        rows = con.execute(
+            """
+            SELECT thread_id
+            FROM orchestration_v2_projection_threads
+            WHERE deleted_at IS NULL AND archived_at IS NULL
+              AND json_extract(payload_json, '$.lineage.parentThreadId') IS NULL
+            """
+        ).fetchall()
+        return {r[0] for r in rows if r and r[0]}
+    except sqlite3.Error:
+        return None
+    finally:
+        if con is not None:
+            try:
+                con.close()
+            except sqlite3.Error:
+                pass
+
+
 def retire_dead(entries=None):
     """Mark unspoken summaries whose terminal is gone as spoken, and return
     how many were retired.
@@ -2144,12 +2380,24 @@ def retire_dead(entries=None):
     entries = load_queue() if entries is None else entries
     alive = live_ttys()
     booted = boot_time()
+    t3_live = None
+    t3_checked = False
     if alive is None and booted is None:
         return 0  # cannot prove anything is dead; leave the queue alone
     dead, retired = set(), 0
     for e in entries:
         tty = e.get("tty")
         if e.get("spoken") or not tty:
+            continue
+        if is_t3_target(tty):
+            if not t3_checked:
+                t3_live = live_t3_threads()
+                t3_checked = True
+            if t3_live is not None and tty[3:] not in t3_live:
+                e["spoken"] = True
+                e["retired"] = "thread gone"
+                dead.add(tty)
+                retired += 1
             continue
         # Either test alone leaves a hole: `ps` cannot tell that a live
         # ttys006 is a REUSED ttys006, and the boot clock says nothing
@@ -2163,6 +2411,9 @@ def retire_dead(entries=None):
     if not dead or not save_queue(entries):
         return 0
     for tty in dead:
+        if is_t3_target(tty):
+            tint_stop(tty)
+            continue
         # The tint record outlives the tab too, and restore_stale() cannot
         # clear it: repainting a tab that is gone always fails, so the
         # record would be kept for a retry that can never succeed. There is
@@ -2196,11 +2447,27 @@ def wait_color(age_secs):
 
 
 def focused_tty():
-    """tty of the tab you are actually looking at, or None.
+    """tty of the tab (or 't3:<thread_id>' in T3 Code) you are actually looking at, or None.
 
-    Asks the terminal app directly (its own `frontmost` property), so
-    this needs no Accessibility permission — unlike raising a window.
+    Checks the frontmost app via lsappinfo (no Accessibility permission needed)
+    so the single watcher works across Terminal.app, iTerm2, and T3 Code
+    regardless of which app spawned it.
     """
+    bundle = _frontmost_bundle_id()
+    if bundle == T3_BUNDLE_ID:
+        return t3_focused_thread()
+    if bundle == "com.apple.Terminal":
+        out = _osascript('tell application "Terminal"\nif frontmost then\n'
+                         "return tty of selected tab of front window\n"
+                         'end if\nend tell\nreturn ""')
+        return out or None
+    if bundle == "com.googlecode.iterm2":
+        out = _osascript('tell application "iTerm2"\nif frontmost then\n'
+                         "return tty of current session of current window\n"
+                         'end if\nend tell\nreturn ""')
+        return out or None
+    if bundle:
+        return None
     term = os.environ.get("TERM_PROGRAM") or ""
     if term == "Apple_Terminal":
         out = _osascript('tell application "Terminal"\nif frontmost then\n'
@@ -2467,6 +2734,8 @@ def speak_on_focus(tty, queued):
     rgb = resolve_tab_color(window[0].get("session"))
     if tint_start(tty, window[0].get("term"), rgb, proc.pid):
         spawn_untinter(tty)
+    else:
+        spawn_badge_clear(proc.pid)
 
 
 def badge(text, session_id=None):
@@ -2545,16 +2814,17 @@ def play_chime(after_pid=None):
         pass
 
 
-def notify(title, text, session_id=None):
+def notify(title, text, session_id=None, subtitle=None):
     """Banner for a summary that could NOT be spoken — you were on a call,
     or another terminal was talking. Never for one you just heard, and
     never focus-stealing: a banner cannot take the keyboard."""
     if resolve_setting(session_id, "notify", ("on", "off"), "on") == "off":
         return
     body = text if len(text) <= 200 else text[:197].rsplit(" ", 1)[0] + "…"
+    sub = subtitle or "waiting — focus the terminal to hear it"
     esc = lambda s: s.replace("\\", "\\\\").replace('"', '\\"')
     _osascript(f'display notification "{esc(body)}" with title '
-               f'"{esc(title)}" subtitle "waiting — focus the terminal to hear it"')
+               f'"{esc(title)}" subtitle "{esc(sub)}"')
 
 
 def spawn_watch():
@@ -2666,6 +2936,23 @@ def spawn_untinter(tty):
                      start_new_session=True)
 
 
+def spawn_badge_clear(pid):
+    """Detached: clear the menu-bar badge once `pid` stops speaking (for targets without a tab tint)."""
+    subprocess.Popen([sys.executable, os.path.abspath(__file__), "--clear-badge", str(pid)],
+                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                     start_new_session=True)
+
+
+def clear_badge_after(pid):
+    deadline = time.time() + 900
+    while time.time() < deadline:
+        if not still_speaking(pid):
+            break
+        time.sleep(0.3)
+    if active_say_pid() is None and not pending_by_tty():
+        badge(None)
+
+
 def untint(tty):
     deadline = time.time() + 900
     while time.time() < deadline:
@@ -2762,34 +3049,25 @@ def drain():
             badge(None)
 
 
-def main():
-    try:
-        payload = json.load(sys.stdin)
-    except (json.JSONDecodeError, ValueError):
-        return
-    # The turn is over, so any question it asked is closed — clear the ask
-    # cue before anything can return early. Belt and braces for a
-    # PostToolUse that never fired (question dismissed, session killed).
-    ask_clear(owning_tty())
-    transcript = payload.get("transcript_path")
-    if not transcript or not os.path.exists(transcript):
-        return
-    session_id = payload.get("session_id") or os.path.splitext(
-        os.path.basename(transcript))[0]
+def deliver_text(session_id, text, project, name=None, tty=None, term=""):
+    """Deliver one assistant turn through the full claude-speaker policy:
+    mode/cap/sanitize, call silence, focus/hold gating, mutex, chime, notify,
+    menu-bar badge, and tab tint."""
     mode = resolve_mode(session_id)
     if mode == "off":
         return
     restore_stale()  # heal any terminal a killed watcher left tinted
-    text = fresh_assistant_text(transcript, session_id)
     if not text:
         return
     spoken = pick_speech(text, mode, resolve_summary_cap(session_id, text))
     if not spoken:
         return
-    project = os.path.basename(payload.get("cwd") or "") or "unknown"
+    project = project or "unknown"
     rgb = resolve_tab_color(session_id)
-    tty = owning_tty()
-    term = os.environ.get("TERM_PROGRAM") or ""
+    display_name = (humanize(name) if name
+                    else (humanize(session_name(session_id) or "")
+                          or speak_name(project)))
+    sub = "waiting — open this T3 thread to hear it" if is_t3_target(tty) else None
     if on_call():
         # Mic or camera is live — Justin is probably on a call. Total
         # silence (even the chime would bleed into a meeting); the summary
@@ -2799,10 +3077,8 @@ def main():
                  "session": session_id, "text": spoken, "spoken": False,
                  "held": "call", "tty": tty, "term": term,
                  "color": ("#%02x%02x%02x" % rgb) if rgb else "off",
-                 "name": humanize(session_name(session_id) or "")
-                         or speak_name(project)})
-        notify(humanize(session_name(session_id) or "") or speak_name(project),
-               spoken, session_id)
+                 "name": display_name})
+        notify(display_name, spoken, session_id, subtitle=sub)
         spawn_watch()
         return
     busy_pid = active_say_pid()
@@ -2819,16 +3095,13 @@ def main():
         busy_pid is None and tty is not None and collision == "hold"
         and resolve_setting(session_id, "focus_speak", ("on", "off"), "on") == "on"
         and tty == focused_tty())
-    # Resolve the announce-name now, while the session registry entry is
-    # alive: /rename (or auto) session title > /tts names map > folder name.
-    title = session_name(session_id)
     # The terminal is carried on the entry so a later readout (the
     # follow-mode drainer, or a focus read) tints the terminal the
     # summary CAME from, not whichever one is doing the speaking.
     entry = {"ts": int(time.time()), "project": project,
              "session": session_id, "text": spoken,
              "spoken": busy_pid is None and (collision != "hold" or focused_here),
-             "name": humanize(title) if title else speak_name(project),
+             "name": display_name,
              "tty": tty, "term": term,
              "color": ("#%02x%02x%02x" % rgb) if rgb else "off",
              "raise": resolve_raise(session_id)}
@@ -2836,31 +3109,23 @@ def main():
         entry["follow"] = True
     enqueue(entry)
     if collision == "hold" and not focused_here:
-        # You are not looking at this terminal, so nothing speaks. The tab
-        # goes green and a soft chime says "something arrived" — enough to
-        # notice when you're deep in something, not enough to pull you out
-        # of it. It reads out when you click into the terminal.
+        # You are not looking at this terminal/thread, so nothing speaks.
+        # Soft chime says "something arrived"; reads out on focus.
         spawn_watch()
         chime(after_pid=busy_pid, session_id=session_id)
-        notify(entry["name"], spoken, session_id)
+        notify(entry["name"], spoken, session_id, subtitle=sub)
         return
     if busy_pid is not None:
-        # Something is already talking: don't collide. Either way the
-        # summary is now unspoken and waiting, so the tab starts aging
-        # green → yellow → red and reads out when you focus it.
+        # Something is already talking: don't collide.
         spawn_watch()
-        notify(entry["name"], spoken, session_id)
+        notify(entry["name"], spoken, session_id, subtitle=sub)
         if collision == "follow":
-            # The summary speaks automatically right after the current
-            # speech (and any earlier queued entries) — no chime.
             spawn_drainer()
             return
-        # chime (default): chime AFTER the current speech finishes so
-        # neither is masked; the summary waits for a click or /spoken-recap.
         chime(after_pid=busy_pid, session_id=session_id)
         return
     # Name-prefixed on every path — immediate, drainer, /spoken-recap — so a
-    # summary is always attributable to a terminal, contention or not.
+    # summary is always attributable to a terminal/thread, contention or not.
     badge("🔊 " + entry["name"], session_id)
     proc = start_say(session_id, f"{entry['name']}: {spoken}",
                      _unspeak_key(entry))
@@ -2868,8 +3133,36 @@ def main():
     # when the voice stops, since the hook itself must return now.
     if tint_start(tty, term, rgb, proc.pid):
         spawn_untinter(tty)
-    if entry["raise"] == "window":
+    else:
+        spawn_badge_clear(proc.pid)
+    if entry["raise"] == "window" and not is_t3_target(tty):
         raise_window(tty, term)
+
+
+def main():
+    if _in_t3_code() and _t3_watcher_alive():
+        return
+    try:
+        payload = json.load(sys.stdin)
+    except (json.JSONDecodeError, ValueError):
+        return
+    # The turn is over, so any question it asked is closed — clear the ask
+    # cue before anything can return early. Belt and braces for a
+    # PostToolUse that never fired (question dismissed, session killed).
+    ask_clear(owning_tty())
+    transcript = payload.get("transcript_path")
+    if not transcript or not os.path.exists(transcript):
+        return
+    session_id = payload.get("session_id") or os.path.splitext(
+        os.path.basename(transcript))[0]
+    if resolve_mode(session_id) == "off":
+        return
+    text = fresh_assistant_text(transcript, session_id)
+    if not text:
+        return
+    project = os.path.basename(payload.get("cwd") or "") or "unknown"
+    deliver_text(session_id, text, project, name=None,
+                 tty=owning_tty(), term=os.environ.get("TERM_PROGRAM") or "")
 
 
 def _arg(flag):
@@ -2904,6 +3197,24 @@ if __name__ == "__main__":
             drain()
         elif "--untint" in sys.argv:
             untint(sys.argv[sys.argv.index("--untint") + 1])
+        elif "--clear-badge" in sys.argv:
+            pid_s = _arg("--clear-badge")
+            if pid_s and pid_s.isdigit():
+                clear_badge_after(int(pid_s))
+        elif "--deliver" in sys.argv:
+            try:
+                p = json.load(sys.stdin)
+            except (json.JSONDecodeError, ValueError):
+                p = None
+            if isinstance(p, dict):
+                deliver_text(
+                    p.get("session_id") or "",
+                    p.get("text") or "",
+                    p.get("project") or "unknown",
+                    name=p.get("name"),
+                    tty=p.get("tty"),
+                    term=p.get("term") or "",
+                )
         elif "--callguard" in sys.argv:
             guarded = _arg("--callguard")
             if guarded and guarded.isdigit():

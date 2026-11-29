@@ -29,6 +29,9 @@ MANAGED=(
   scripts/speak-response.py
   scripts/tts-recap.py
   scripts/repeat-hook.py
+  scripts/t3-watcher.py
+  scripts/cursor-hook.py
+  scripts/agy-hook.py
   commands/tts.md
   commands/spoken-recap.md
   commands/tts-wizard.md
@@ -37,6 +40,9 @@ PY_MANAGED=(
   scripts/speak-response.py
   scripts/tts-recap.py
   scripts/repeat-hook.py
+  scripts/t3-watcher.py
+  scripts/cursor-hook.py
+  scripts/agy-hook.py
 )
 # Compiled helpers, as "source:binary". These are the one part of the
 # install that --link cannot keep live: linking a .py makes edits current
@@ -317,6 +323,219 @@ if grep -qF "## Spoken Summary (TTS)" "$CLAUDE_MD"; then
 else
   cat "$REPO_DIR/claude-md-snippet.md" >> "$CLAUDE_MD"
   echo "Spoken-summary convention appended to ~/.claude/CLAUDE.md"
+fi
+
+# --- Optional: Cursor repeat/shh hook (~/.cursor/hooks.json) ---
+if [[ -d "$HOME/.cursor" ]]; then
+  python3 - <<'PY'
+import json, os
+
+path = os.path.expanduser("~/.cursor/hooks.json")
+cmd = "python3 " + os.path.expanduser("~/.claude/scripts/cursor-hook.py")
+try:
+    with open(path) as f:
+        cfg = json.load(f)
+    if not isinstance(cfg, dict):
+        cfg = {}
+except (OSError, ValueError):
+    cfg = {}
+
+cfg.setdefault("version", 1)
+hooks = cfg.setdefault("hooks", {})
+entries = hooks.setdefault("beforeSubmitPrompt", [])
+replaced = False
+exists = False
+for entry in entries:
+    if isinstance(entry, dict) and "cursor-hook.py" in str(entry.get("command", "")):
+        if entry.get("command") == cmd:
+            exists = True
+        else:
+            entry["command"] = cmd
+            entry.setdefault("timeout", 20)
+            replaced = True
+if not exists and not replaced:
+    entries.append({"command": cmd, "timeout": 20})
+    changed = True
+else:
+    changed = replaced
+
+if changed:
+    with open(path, "w") as f:
+        json.dump(cfg, f, indent=2)
+        f.write("\n")
+    print("Cursor beforeSubmitPrompt hook registered in ~/.cursor/hooks.json")
+else:
+    print("Cursor beforeSubmitPrompt hook already registered — leaving it as it is")
+PY
+fi
+
+# --- Optional: Antigravity / Gemini hooks (~/.gemini) ---
+if [[ -d "$HOME/.gemini" || -d "$HOME/.t3/userdata/providers/antigravity" ]]; then
+  mkdir -p "$HOME/.gemini/config"
+  python3 - <<'PY'
+import json, os
+
+path = os.path.expanduser("~/.gemini/config/hooks.json")
+cmd = "python3 " + os.path.expanduser("~/.claude/scripts/agy-hook.py")
+try:
+    with open(path) as f:
+        cfg = json.load(f)
+    if not isinstance(cfg, dict):
+        cfg = {}
+except (OSError, ValueError):
+    cfg = {}
+
+desired = {
+    "PreInvocation": [
+        {"type": "command", "command": f"{cmd} --repeat", "timeout": 25},
+    ],
+    "PreToolUse": [
+        {
+            "matcher": "ask_question",
+            "hooks": [{"type": "command", "command": f"{cmd} --ask-open", "timeout": 10}],
+        },
+        {
+            "matcher": "exit_plan_mode",
+            "hooks": [{"type": "command", "command": f"{cmd} --plan-open", "timeout": 10}],
+        },
+    ],
+    "PostToolUse": [
+        {
+            "matcher": "ask_question|exit_plan_mode",
+            "hooks": [{"type": "command", "command": f"{cmd} --ask-close", "timeout": 10}],
+        },
+    ],
+    "Stop": [
+        {"type": "command", "command": f"{cmd} --stop", "timeout": 10},
+    ],
+}
+
+if cfg.get("claude-speaker") != desired:
+    cfg["claude-speaker"] = desired
+    with open(path, "w") as f:
+        json.dump(cfg, f, indent=2)
+        f.write("\n")
+    print("Antigravity/Gemini hooks registered in ~/.gemini/config/hooks.json")
+else:
+    print("Antigravity/Gemini hooks already registered — leaving them as they are")
+PY
+
+  GEMINI_MD="$HOME/.gemini/GEMINI.md"
+  touch "$GEMINI_MD"
+  if grep -qF "## Spoken Summary (TTS)" "$GEMINI_MD"; then
+    echo "Spoken-summary convention already in ~/.gemini/GEMINI.md"
+  else
+    cat "$REPO_DIR/claude-md-snippet.md" >> "$GEMINI_MD"
+    echo "Spoken-summary convention appended to ~/.gemini/GEMINI.md"
+  fi
+
+  # Link T3's per-profile Antigravity config dirs to ~/.gemini/{config/hooks.json,GEMINI.md}
+  if [[ -d "$HOME/.t3/userdata/providers/antigravity" ]]; then
+    for cfg_dir in "$HOME/.t3/userdata/providers/antigravity"/*/config; do
+      [[ -d "$cfg_dir" ]] || continue
+      if [[ ! -e "$cfg_dir/hooks.json" && ! -L "$cfg_dir/hooks.json" ]]; then
+        ln -s "$HOME/.gemini/config/hooks.json" "$cfg_dir/hooks.json"
+        echo "Linked $cfg_dir/hooks.json -> ~/.gemini/config/hooks.json"
+      fi
+      if [[ ! -e "$cfg_dir/GEMINI.md" && ! -L "$cfg_dir/GEMINI.md" ]]; then
+        ln -s "$HOME/.gemini/GEMINI.md" "$cfg_dir/GEMINI.md"
+        echo "Linked $cfg_dir/GEMINI.md -> ~/.gemini/GEMINI.md"
+      fi
+    done
+  fi
+fi
+
+# --- Optional: T3 Code watcher + live sidebar theme (~/.t3/userdata) ---
+if [[ -d "$HOME/.t3/userdata" ]]; then
+  # 1. Seed the claude-speaker theme file (never clobber active CSS).
+  mkdir -p "$HOME/.t3/userdata/themes"
+  T3_THEME="$HOME/.t3/userdata/themes/claude-speaker.json"
+  if [[ ! -f "$T3_THEME" ]]; then
+    cat > "$T3_THEME" <<'JSON'
+{
+  "version": 1,
+  "name": "Claude Speaker",
+  "appearance": "dark",
+  "colors": {
+    "update": "#38bdf8"
+  },
+  "css": ""
+}
+JSON
+    echo "Installed T3 Code theme at $T3_THEME"
+  else
+    echo "T3 Code theme already present at $T3_THEME"
+  fi
+
+  python3 - <<'PY'
+import datetime, json, os
+
+path = os.path.expanduser("~/.t3/userdata/settings.json")
+try:
+    with open(path) as f:
+        cfg = json.load(f)
+    if not isinstance(cfg, dict):
+        cfg = {}
+except (OSError, ValueError):
+    cfg = {}
+
+cur = cfg.get("defaultTheme")
+if not cur:
+    cfg["defaultTheme"] = "claude-speaker"
+    cfg["defaultThemeSetAt"] = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.000Z")
+    with open(path, "w") as f:
+        json.dump(cfg, f, indent=2)
+        f.write("\n")
+    print("Activated 'Claude Speaker' theme in ~/.t3/userdata/settings.json")
+elif cur == "claude-speaker":
+    print("T3 Code 'Claude Speaker' theme already active")
+else:
+    print(f"T3 Code theme is '{cur}' — select 'Claude Speaker' in T3 Settings for live sidebar row tints")
+PY
+
+  # 2. Install & load the T3 watcher LaunchAgent (zero-CPU idle poll of statev2.sqlite).
+  mkdir -p "$HOME/Library/LaunchAgents"
+  PYTHON3_BIN="$(command -v python3 || echo /usr/bin/python3)"
+  T3_PLIST="$HOME/Library/LaunchAgents/com.claude-speaker.t3.plist"
+  UID_NUM="$(id -u)"
+
+  cat > "$T3_PLIST" <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.claude-speaker.t3</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>${PYTHON3_BIN}</string>
+    <string>${HOME}/.claude/scripts/t3-watcher.py</string>
+  </array>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PATH</key>
+    <string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+  </dict>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <true/>
+  <key>ThrottleInterval</key>
+  <integer>5</integer>
+  <key>StandardErrorPath</key>
+  <string>/tmp/claude-speaker-t3.log</string>
+  <key>StandardOutPath</key>
+  <string>/tmp/claude-speaker-t3.log</string>
+</dict>
+</plist>
+PLIST
+
+  launchctl bootout "gui/$UID_NUM/com.claude-speaker.t3" 2>/dev/null || true
+  if launchctl bootstrap "gui/$UID_NUM" "$T3_PLIST" 2>/dev/null; then
+    echo "Loaded LaunchAgent com.claude-speaker.t3 (watches T3 Code turns across all providers)"
+  else
+    echo "WARNING: could not load $T3_PLIST — load it manually with: launchctl bootstrap gui/$UID_NUM $T3_PLIST" >&2
+  fi
 fi
 
 echo
