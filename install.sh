@@ -155,7 +155,7 @@ if [[ "$CHECK" == 1 ]]; then
   done
   echo
   if [[ -d "$HOME/.t3/userdata" ]]; then
-    if launchctl list 2>/dev/null | grep -qE '^[0-9]+[[:space:]]+0[[:space:]]+com\.claude-speaker\.t3$'; then
+    if [[ "$(launchctl list com.claude-speaker.t3 2>/dev/null || true)" == *'"PID"'* ]]; then
       printf '  %-28s running\n' "t3-watcher LaunchAgent"
     else
       printf '  %-28s NOT RUNNING (re-run install.sh)\n' "t3-watcher LaunchAgent"
