@@ -40,6 +40,7 @@ ls -t ~/.claude/projects/<encoded-cwd>/*.jsonl | head -1   # cwd, / and spaces �
    | **Banners** (`notify`) | Notification for a summary that *couldn't* be spoken. Never for one you just heard |
    | **Chime** (`chime`) | The soft arrival tone. Off = color only |
    | **Mode** (`mode`) | `summary` speaks the 🔊 line · `full` speaks the whole response · `off` silent |
+   | **Fallback** (`fallback`) | `off` (default) stays silent when a turn has no 🔊 line · `on` falls back to reading the sanitized response body (`rr full` still reads the full response on demand either way) |
    | **Length** (`summary_chars`) | Adaptive by default (scales with how big the turn was); a number sets a flat cap |
    | **Raise** (`raise`) | Off by default — macOS can't raise a window without making it key inside its app, so it can take your keyboard |
    | **Voice** (`voice`) | Which `say -v` voice speaks. `default` = macOS's own system voice. Validated against the installed list at set time — a typo'd name would otherwise speak nothing, silently, forever |

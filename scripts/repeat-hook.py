@@ -123,48 +123,132 @@ def stop_speaking():
         os.kill(pid, 15)
     except (OSError, ValueError):
         return "repeat: nothing is speaking"
+    try:
+        import time
+        for _ in range(10):
+            try:
+                os.kill(pid, 0)
+            except OSError:
+                break
+            time.sleep(0.03)
+        module = speaker_module()
+        module.restore_stale()
+        if not module.pending_by_tty():
+            module.badge(None)
+    except Exception:
+        pass
     return "repeat: stopped"
+
+
+def _clean_prompt(raw):
+    """Strip T3 Code / Antigravity XML wrappers around the user's actual prompt."""
+    text = (raw or "").strip()
+    m = re.search(r"<user_request>\s*(.*?)\s*</user_request>",
+                  text, flags=re.DOTALL | re.IGNORECASE)
+    if m:
+        return m.group(1).strip()
+    for tag in ("t3_code_orchestration_instructions", "runtime_info",
+                "pull_request_linking", "system_reminder", "assistant_citations"):
+        text = re.sub(rf"<{tag}\b[^>]*>.*?</{tag}>", "",
+                      text, flags=re.DOTALL | re.IGNORECASE)
+    return text.strip()
+
+
+def _t3_thread_context(module, thread_id=None):
+    """If running inside T3 Code (or given an explicit T3 thread_id),
+    return (thread_id, title, last_assistant_text)."""
+    tid = thread_id
+    if not tid:
+        if not module._in_t3_code():
+            return None, None, None
+        target = module.t3_focused_thread()
+        if not target or not target.startswith("t3:"):
+            return None, None, None
+        tid = target[3:]
+    if not os.path.exists(module.T3_DB):
+        return tid, None, None
+    import sqlite3
+    con = None
+    try:
+        con = sqlite3.connect(f"file:{module.T3_DB}?mode=ro", uri=True, timeout=1.0)
+        trow = con.execute(
+            "SELECT title FROM orchestration_v2_projection_threads WHERE thread_id = ?",
+            (tid,),
+        ).fetchone()
+        title = trow[0] if trow and trow[0] else None
+        mrows = con.execute(
+            """
+            SELECT payload_json
+            FROM orchestration_v2_projection_messages
+            WHERE thread_id = ? AND role = 'assistant'
+            ORDER BY created_at DESC
+            LIMIT 10
+            """,
+            (tid,),
+        ).fetchall()
+        last_text = None
+        for (mpj,) in mrows:
+            try:
+                txt = (json.loads(mpj).get("text") or "").strip()
+            except (ValueError, TypeError):
+                txt = ""
+            if txt:
+                last_text = txt
+                break
+        return tid, title, last_text
+    except sqlite3.Error:
+        return tid, None, None
+    finally:
+        if con is not None:
+            try:
+                con.close()
+            except sqlite3.Error:
+                pass
 
 
 def replay_turn(payload, kind):
     """Re-read this session's last response, in full or in the mode you
     are not configured for. Free: the text comes from the transcript on
-    disk, so the model is never involved."""
-    transcript = payload.get("transcript_path")
-    if not transcript or not os.path.exists(transcript):
-        return "repeat: no transcript for this session"
+    disk (or T3 Code's SQLite DB), so the model is never involved."""
     try:
         module = speaker_module()
-        text, _ = module.last_assistant_text(transcript)
     except (OSError, ValueError, ImportError, AttributeError) as exc:
-        return f"repeat: could not read the last response ({exc})"
+        return f"repeat: could not load speaker module ({exc})"
+    t3_tid, t3_title, t3_text = _t3_thread_context(
+        module, thread_id=payload.get("t3_thread_id"))
+    text = t3_text
+    if not text:
+        transcript = payload.get("transcript_path")
+        if not transcript or not os.path.exists(transcript):
+            return "repeat: no transcript for this session"
+        try:
+            text, _ = module.last_assistant_text(transcript)
+        except (OSError, ValueError, ImportError, AttributeError) as exc:
+            return f"repeat: could not read the last response ({exc})"
     if not text:
         return "repeat: nothing said in this session yet"
-    session_id = payload.get("session_id")
+    session_id = t3_tid or payload.get("session_id")
     mode = module.resolve_mode(session_id)
     if kind == "inverse":
         target = "summary" if mode == "full" else "full"
     else:
         target = "full"
     spoken = module.pick_speech(
-        text, target, module.resolve_summary_cap(session_id, text))
+        text, target, module.resolve_summary_cap(session_id, text),
+        fallback="on")
     if not spoken:
         return "repeat: nothing to say"
-    title = module.session_name(session_id)
+    title = t3_title or module.session_name(session_id)
     name = (module.humanize(title) if title
             else module.speak_name(os.path.basename(payload.get("cwd") or "")))
-    proc = subprocess.Popen(module.say_argv(session_id, f"{name}: {spoken}"),
-                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                            start_new_session=True)
-    try:
-        with open(PID_FILE, "w") as f:
-            f.write(str(proc.pid))
-    except OSError:
-        pass
-    tty = module.owning_tty()
-    if module.tint_start(tty, os.environ.get("TERM_PROGRAM") or "",
-                         module.resolve_tab_color(session_id), proc.pid):
+    module.badge("🔊 " + name, session_id)
+    proc = module.start_say(session_id, f"{name}: {spoken}")
+    tty = f"t3:{t3_tid}" if t3_tid else module.owning_tty()
+    term = "T3Code" if t3_tid else (os.environ.get("TERM_PROGRAM") or "")
+    if module.tint_start(tty, term, module.resolve_tab_color(session_id), proc.pid):
         module.spawn_untinter(tty)
+    else:
+        module.spawn_badge_clear(proc.pid)
     words = len(spoken.split())
     return (f"repeat: reading the {target} version (~{words} words)"
             + (" — `repeat stop` to cut it off" if words > 120 else ""))
@@ -223,7 +307,7 @@ def main():
         payload = json.load(sys.stdin)
     except (json.JSONDecodeError, ValueError):
         return 0
-    kind, arg = parse_trigger(payload.get("prompt"))
+    kind, arg = parse_trigger(_clean_prompt(payload.get("prompt")))
     if kind is None:
         return 0  # not for us — hand the prompt to Claude untouched
     if kind == "stop-if-speaking":
@@ -244,9 +328,20 @@ def main():
     if kind in ("full", "inverse"):
         print(replay_turn(payload, kind), file=sys.stderr)
         return 2
+    session_id = payload.get("t3_thread_id") or payload.get("session_id")
+    if not payload.get("t3_thread_id") and (
+            os.environ.get("T3CODE_DESKTOP_HOST_SCOPE")
+            or os.environ.get("__CFBundleIdentifier") == "com.t3tools.t3code"):
+        try:
+            module = speaker_module()
+            t3_tid, _, _ = _t3_thread_context(module)
+            if t3_tid:
+                session_id = t3_tid
+        except Exception:
+            pass
     try:
         out = subprocess.run(
-            [sys.executable, RECAP] + recap_args(kind, payload.get("session_id"), arg),
+            [sys.executable, RECAP] + recap_args(kind, session_id, arg),
             capture_output=True, text=True, timeout=20)
     except (OSError, subprocess.SubprocessError) as exc:
         print(f"repeat: replay failed ({exc})", file=sys.stderr)
