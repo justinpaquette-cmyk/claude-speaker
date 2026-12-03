@@ -733,4 +733,6 @@ if [[ "$LINK" == 1 ]]; then
   echo
 fi
 echo "Done. Restart your Claude Code sessions (or open /hooks once in each) to activate."
-say "Claude can talk now."
+if [[ "$LINK" != 1 && ! -f "$HOME/.claude/tts-state.json" ]]; then
+  say "Claude can talk now."
+fi

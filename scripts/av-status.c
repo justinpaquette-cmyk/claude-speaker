@@ -16,6 +16,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
+#include <unistd.h>
 
 /* Process-level input state (macOS 14+). Define the four-char selectors
  * ourselves so this also compiles against older SDK headers. */
@@ -187,10 +188,30 @@ static int cam_running(void) {
     return running;
 }
 
-int main(void) {
+static void print_status(void) {
     int mic = mic_running_by_process();
     if (mic < 0)
         mic = mic_running_by_device();
     printf("mic=%d cam=%d\n", mic ? 1 : 0, cam_running() ? 1 : 0);
+    fflush(stdout);
+}
+
+int main(int argc, char **argv) {
+    if (argc >= 2 && strcmp(argv[1], "--stream") == 0) {
+        long ms = (argc >= 3) ? atol(argv[2]) : 2000;
+        if (ms < 250) ms = 250;
+        if (ms > 60000) ms = 60000;
+        /* Keep one CoreAudio/CoreMediaIO HAL connection open instead of
+         * spawning a fresh client on every poll (which slams coreaudiod with
+         * ~150ms connect/teardown locks and causes audio crackling). */
+        while (1) {
+            print_status();
+            if (ferror(stdout) || feof(stdout))
+                break;
+            usleep((useconds_t)(ms * 1000));
+        }
+        return 0;
+    }
+    print_status();
     return 0;
 }

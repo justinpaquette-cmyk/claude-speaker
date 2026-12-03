@@ -119,6 +119,7 @@ import hashlib
 import json
 import os
 import re
+import select
 import signal
 import sqlite3
 import subprocess
@@ -2680,6 +2681,13 @@ def watch():
     # and one that starts with the mic cold must not invent an edge on its
     # first poll and read at a terminal nobody asked.
     was_calling = on_call()
+    calling = was_calling
+    last_call_check = time.time()
+    seen_held_call_ts = max(
+        (e.get("ts", 0) for q in pending_by_tty().values() for e in q
+         if e.get("held") == "call"),
+        default=0,
+    )
     # Consecutive failed pending-paints per tty, and the poll each is next
     # eligible to retry on. Watcher-local on purpose: a fresh watcher should
     # start out willing to try every tab again.
@@ -2711,9 +2719,23 @@ def watch():
             return
         now = time.time()
         focus = focused_tty()
-        # Once per poll: on_call() shells out to the av helper, and three
-        # separate readout gates below ask the same question.
-        calling = on_call()
+        # Avoid hammering coreaudiod with cold av-status HAL client connects
+        # every 0.5s while idle (which spikes coreaudiod CPU and causes audio
+        # crackling). Only poll on_call() every 3s while waiting for an active
+        # call to end, or on demand right before speaking.
+        max_held_ts = max(
+            (e.get("ts", 0) for q in waiting.values() for e in q
+             if e.get("held") == "call"),
+            default=0,
+        )
+        if max_held_ts > seen_held_call_ts:
+            seen_held_call_ts = max_held_ts
+            was_calling = True
+            calling = True
+            last_call_check = 0.0
+        if was_calling and (now - last_call_check) >= 3.0:
+            calling = on_call()
+            last_call_check = now
         # A call suppresses every readout at the source — the Stop hook
         # queues silently, an opening question neither speaks nor tints.
         # Nothing is owed for it, because being owed a read hangs off a
@@ -2734,7 +2756,7 @@ def watch():
                 owed = focus
             if focus in asking:
                 ask_owed = focus
-        was_calling = calling
+            was_calling = False
         if active_say_pid() is None:  # a live readout owns the badge instead
             if waiting:
                 oldest = min(e.get("ts", now) for q in waiting.values() for e in q)
@@ -2823,6 +2845,17 @@ def watch():
             if left and _silence_ask(left):
                 _unhear_cut(last_focus, left)
             last_focus = focus
+        cur = asking.get(focus)
+        want_speak = (
+            (owed and owed in waiting and active_say_pid() is None)
+            or (ask_owed and ask_owed in asking and active_say_pid() is None)
+            or bool(cur)
+        )
+        if want_speak and (now - last_call_check) >= 1.5:
+            calling = on_call()
+            last_call_check = now
+            if calling:
+                was_calling = True
         if owed and owed in waiting and active_say_pid() is None and not calling:
             ready = [e for e in waiting[owed]
                      if resolve_setting(e.get("session"), "focus_speak",
@@ -2836,7 +2869,6 @@ def watch():
         # other time. When the screen answers, it owns the read and the
         # click-cursor below stays quiet; when it cannot tell, a click-in
         # falls through to the cursor.
-        cur = asking.get(focus)
         if cur and not calling \
                 and resolve_ask_follow(cur.get("session")) == "screen" \
                 and ask_screen_follow(focus, cur, ask_owed == focus):
@@ -3019,17 +3051,50 @@ def callguard(pid, unspeak=None):
     entry (the purple tab is already their record).
 
     Self-limiting: the loop ends when the voice does.
+    Uses a single persistent `av-status --stream` connection so checking
+    for a mid-speech call does not slam coreaudiod with cold HAL client
+    connects during audio playback.
     """
-    while still_speaking(pid):
-        if on_call():
+    rebuild_av_if_stale()
+    if not os.access(AV_HELPER, os.X_OK):
+        return
+    proc = None
+    try:
+        proc = subprocess.Popen(
+            [AV_HELPER, "--stream", "1500"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+        )
+        while still_speaking(pid):
+            if proc.poll() is not None:
+                return
+            r, _, _ = select.select([proc.stdout], [], [], 0.5)
+            if not r:
+                continue
+            line = proc.stdout.readline()
+            if not line:
+                return
+            if "mic=1" in line or "cam=1" in line:
+                try:
+                    os.kill(pid, signal.SIGTERM)
+                except OSError:
+                    pass
+                if unspeak:
+                    _unspeak_entries(unspeak)
+                return
+    except (OSError, subprocess.SubprocessError):
+        return
+    finally:
+        if proc is not None:
             try:
-                os.kill(pid, signal.SIGTERM)
-            except OSError:
-                pass
-            if unspeak:
-                _unspeak_entries(unspeak)
-            return
-        time.sleep(CALLGUARD_POLL_SECS)
+                proc.terminate()
+                proc.wait(timeout=1)
+            except (OSError, subprocess.SubprocessError):
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
 
 
 def _unspeak_entries(spec):
