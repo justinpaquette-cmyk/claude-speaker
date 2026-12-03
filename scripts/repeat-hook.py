@@ -360,7 +360,7 @@ def _resolve_hotkey_target(module):
                 "project": e.get("project") or "",
                 "transcript_path": _find_claude_transcript(sid)}
 
-    t3 = module.t3_focused_thread()
+    t3 = module.t3_focused_thread(allow_fallback=True)
     if t3 and module.is_t3_target(t3):
         tid = t3[3:]
         return {"t3_thread_id": tid, "session_id": tid,

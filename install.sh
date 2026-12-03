@@ -169,6 +169,14 @@ if [[ "$CHECK" == 1 ]]; then
       printf '  %-28s NOT RUNNING (re-run install.sh)\n' "t3-watcher LaunchAgent"
       bad=1
     fi
+    if [[ -f "$HOME/.claude/tts-t3-focus.json" ]]; then
+      ax_ok="$(python3 -c 'import json, os; d=json.load(open(os.path.expanduser("~/.claude/tts-t3-focus.json"))); print("yes" if d.get("ax_trusted") else "no")' 2>/dev/null || echo "no")"
+      if [[ "$ax_ok" == "yes" ]]; then
+        printf '  %-28s trusted\n' "t3-code focus (AX)"
+      else
+        printf '  %-28s NEEDS ACCESSIBILITY (menu bar -> Enable T3 Focus Tracking)\n' "t3-code focus (AX)"
+      fi
+    fi
     if [[ -f "$HOME/.t3/userdata/themes/claude-speaker.json" ]]; then
       printf '  %-28s installed\n' "t3-code sidebar theme"
     else
@@ -255,14 +263,57 @@ else
   echo "WARNING: no C compiler (install Xcode Command Line Tools) — speech will play even during calls" >&2
 fi
 
-# Build the menu-bar indicator + 0-token global hotkey controller. Optional:
-# without it, colors and speech still work, there is just nothing in the top bar.
+# Build the menu-bar indicator + 0-token global hotkey controller + T3 focus tracker
+# as a lightweight .app bundle (ClaudeSpeaker.app) so macOS Accessibility shows a
+# clean "Claude Speaker" entry and preserves trust across installs.
 if command -v swiftc >/dev/null 2>&1; then
-  BADGE_TMP="$HOME/.claude/scripts/speaking-badge.new.$$"
-  if swiftc -O -framework AppKit -framework Carbon -o "$BADGE_TMP" "$REPO_DIR/scripts/speaking-badge.swift"; then
-    mv -f "$BADGE_TMP" "$HOME/.claude/scripts/speaking-badge"
-    echo "Built ~/.claude/scripts/speaking-badge (menu-bar indicator + global hotkeys: Ctrl+Opt+R / Shift+R / S)"
+  APP_DIR="$HOME/.claude/scripts/ClaudeSpeaker.app"
+  APP_BIN="$APP_DIR/Contents/MacOS/speaking-badge"
+  mkdir -p "$APP_DIR/Contents/MacOS"
+  cat > "$APP_DIR/Contents/Info.plist" <<'APPPLIST'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleIdentifier</key>
+  <string>com.claude-speaker.agent</string>
+  <key>CFBundleName</key>
+  <string>Claude Speaker</string>
+  <key>CFBundleDisplayName</key>
+  <string>Claude Speaker</string>
+  <key>CFBundleExecutable</key>
+  <string>speaking-badge</string>
+  <key>CFBundlePackageType</key>
+  <string>APPL</string>
+  <key>CFBundleVersion</key>
+  <string>1</string>
+  <key>CFBundleShortVersionString</key>
+  <string>1.0</string>
+  <key>LSUIElement</key>
+  <true/>
+</dict>
+</plist>
+APPPLIST
 
+  BADGE_OK=0
+  if [[ -x "$APP_BIN" && ! "$REPO_DIR/scripts/speaking-badge.swift" -nt "$APP_BIN" ]]; then
+    BADGE_OK=1
+    echo "Kept existing ~/.claude/scripts/ClaudeSpeaker.app (source unchanged — preserves Accessibility trust)"
+  else
+    BADGE_TMP="$APP_DIR/Contents/MacOS/speaking-badge.new.$$"
+    if swiftc -O -framework AppKit -framework Carbon -framework ApplicationServices -o "$BADGE_TMP" "$REPO_DIR/scripts/speaking-badge.swift"; then
+      mv -f "$BADGE_TMP" "$APP_BIN"
+      codesign --force --sign - --identifier com.claude-speaker.agent "$APP_DIR" 2>/dev/null || true
+      BADGE_OK=1
+      echo "Built ~/.claude/scripts/ClaudeSpeaker.app (menu-bar indicator + hotkeys + T3 focus tracker)"
+    else
+      rm -f "$BADGE_TMP"
+      echo "WARNING: speaking-badge failed to build — no menu-bar indicator or global hotkeys" >&2
+    fi
+  fi
+
+  if [[ "$BADGE_OK" == "1" ]]; then
+    ln -snf "$APP_BIN" "$HOME/.claude/scripts/speaking-badge"
     mkdir -p "$HOME/Library/LaunchAgents"
     HK_PLIST="$HOME/Library/LaunchAgents/com.claude-speaker.hotkeys.plist"
     UID_NUM="$(id -u)"
@@ -275,7 +326,7 @@ if command -v swiftc >/dev/null 2>&1; then
   <string>com.claude-speaker.hotkeys</string>
   <key>ProgramArguments</key>
   <array>
-    <string>${HOME}/.claude/scripts/speaking-badge</string>
+    <string>${HOME}/.claude/scripts/ClaudeSpeaker.app/Contents/MacOS/speaking-badge</string>
     <string>--daemon</string>
   </array>
   <key>EnvironmentVariables</key>
@@ -303,13 +354,10 @@ PLIST
       sleep 0.2
     done
     if launchctl bootstrap "gui/$UID_NUM" "$HK_PLIST" 2>/dev/null; then
-      echo "Loaded LaunchAgent com.claude-speaker.hotkeys (0-token hotkeys: Ctrl+Opt+R, Ctrl+Opt+Shift+R, Ctrl+Opt+S)"
+      echo "Loaded LaunchAgent com.claude-speaker.hotkeys (0-token hotkeys + T3 focus tracker)"
     else
       echo "WARNING: could not load $HK_PLIST — load it manually with: launchctl bootstrap gui/$UID_NUM $HK_PLIST" >&2
     fi
-  else
-    rm -f "$BADGE_TMP"
-    echo "WARNING: speaking-badge failed to build — no menu-bar indicator or global hotkeys" >&2
   fi
 else
   echo "WARNING: no swiftc — no menu-bar indicator or global hotkeys (everything else works)" >&2

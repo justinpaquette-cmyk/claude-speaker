@@ -1,24 +1,30 @@
-// Menu-bar indicator + 0-token global hotkey controller for claude-speaker.
+// Menu-bar indicator + 0-token global hotkey controller + T3 focus tracker.
 //
 // Two modes:
 //   speaking-badge --daemon   Stay alive in the menu bar (LaunchAgent) so
-//                             global hotkeys and clickable actions work 24/7:
+//                             global hotkeys, clickable actions, and real-time
+//                             T3 Code front-window focus tracking work 24/7:
 //                               ⌃⌥R   replay last summary (`rr`)
 //                               ⌃⌥⇧R  replay full response (`rr full`)
 //                               ⌃⌥S   stop speaking (`shh`)
 //                             Shows `🔈` while idle and mirrors ~/.claude/tts-badge.txt
 //                             (`🔊 <name>` / `🟡 N waiting`) while active.
+//                             Writes ~/.claude/tts-t3-focus.json with the live
+//                             frontmost app + T3 Code window title (via AXUIElement
+//                             once Accessibility is granted to ClaudeSpeaker.app).
 //   speaking-badge            Transient mode (spawned on demand when the daemon
 //                             isn't installed): shows tts-badge.txt and quits
 //                             once the file goes away.
+//   speaking-badge --prompt-ax
+//                             Prompt macOS Accessibility dialog for ClaudeSpeaker.app
+//                             and open Privacy & Security -> Accessibility.
 //
-// Uses Carbon RegisterEventHotKey (no Accessibility permissions needed) and
-// NSApplication .accessory policy (no Dock icon, never steals focus).
-//
-// Built by install.sh:
-//   swiftc -O -framework AppKit -framework Carbon -o ~/.claude/scripts/speaking-badge scripts/speaking-badge.swift
+// Built by install.sh into ~/.claude/scripts/ClaudeSpeaker.app:
+//   swiftc -O -framework AppKit -framework Carbon -framework ApplicationServices \
+//     -o ~/.claude/scripts/ClaudeSpeaker.app/Contents/MacOS/speaking-badge scripts/speaking-badge.swift
 
 import AppKit
+import ApplicationServices
 import Carbon
 import Darwin
 import Foundation
@@ -31,13 +37,32 @@ let claudeDir: String = {
     return ("~/.claude" as NSString).expandingTildeInPath
 }()
 let badgeFile = (claudeDir as NSString).appendingPathComponent("tts-badge.txt")
+let t3FocusFile = (claudeDir as NSString).appendingPathComponent("tts-t3-focus.json")
 let scriptsDir = (claudeDir as NSString).appendingPathComponent("scripts")
 let repeatHook = (scriptsDir as NSString).appendingPathComponent("repeat-hook.py")
 let lockFile = (scriptsDir as NSString).appendingPathComponent(".speaking-badge.lock")
 
+let t3BundleID = "com.t3tools.t3code"
 let isDaemon = CommandLine.arguments.contains("--daemon")
+let isPromptAX = CommandLine.arguments.contains("--prompt-ax")
 let idleTitle = "🔈"
 let maxLifetime: TimeInterval = 3600  // transient backstop only
+
+func promptAccessibility() {
+    let key = kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String
+    let opts = [key: true] as CFDictionary
+    _ = AXIsProcessTrustedWithOptions(opts)
+    if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
+        NSWorkspace.shared.open(url)
+    }
+}
+
+if isPromptAX {
+    if !AXIsProcessTrusted() {
+        promptAccessibility()
+    }
+    exit(0)
+}
 
 // Single-instance lock so spawning on demand never creates a second icon.
 try? FileManager.default.createDirectory(atPath: scriptsDir, withIntermediateDirectories: true)
@@ -85,11 +110,27 @@ func runHotkeyAction(_ action: String) {
     try? proc.run()
 }
 
+func readT3WindowTitle(pid: pid_t) -> String? {
+    let axApp = AXUIElementCreateApplication(pid)
+    for attr in [kAXFocusedWindowAttribute as CFString, kAXMainWindowAttribute as CFString] {
+        var winRef: CFTypeRef?
+        if AXUIElementCopyAttributeValue(axApp, attr, &winRef) == .success, let win = winRef {
+            var titleRef: CFTypeRef?
+            if AXUIElementCopyAttributeValue(win as! AXUIElement, kAXTitleAttribute as CFString, &titleRef) == .success,
+               let title = titleRef as? String, !title.isEmpty {
+                return title
+            }
+        }
+    }
+    return nil
+}
+
 final class MenuActions: NSObject {
     @objc func replayLatest(_ sender: Any?) { runHotkeyAction("latest") }
     @objc func replayFull(_ sender: Any?)   { runHotkeyAction("full") }
     @objc func stopVoice(_ sender: Any?)    { runHotkeyAction("stop") }
     @objc func replayAll(_ sender: Any?)    { runHotkeyAction("all") }
+    @objc func grantAX(_ sender: Any?)      { promptAccessibility() }
 }
 
 let app = NSApplication.shared
@@ -103,6 +144,12 @@ let menu = NSMenu()
 let statusHeader = NSMenuItem(title: "Idle", action: nil, keyEquivalent: "")
 statusHeader.isEnabled = false
 menu.addItem(statusHeader)
+
+let itemGrantAX = NSMenuItem(title: "Enable T3 Focus Tracking (Accessibility)…", action: #selector(MenuActions.grantAX(_:)), keyEquivalent: "")
+itemGrantAX.target = actions
+itemGrantAX.isHidden = AXIsProcessTrusted()
+menu.addItem(itemGrantAX)
+
 menu.addItem(NSMenuItem.separator())
 
 let itemLatest = NSMenuItem(title: "Replay Last Summary (rr)", action: #selector(MenuActions.replayLatest(_:)), keyEquivalent: "r")
@@ -162,7 +209,60 @@ func syncTitle() {
     }
 }
 
+var lastFocusKey = ""
+var lastFocusWrite: TimeInterval = 0
+
+func syncT3Focus(force: Bool = false) {
+    guard isDaemon else { return }
+    let trusted = AXIsProcessTrusted()
+    if itemGrantAX.isHidden != trusted {
+        itemGrantAX.isHidden = trusted
+    }
+    let frontApp = NSWorkspace.shared.frontmostApplication
+    let frontBid = frontApp?.bundleIdentifier ?? ""
+    var title: String? = nil
+    if trusted && frontBid == t3BundleID, let pid = frontApp?.processIdentifier {
+        title = readT3WindowTitle(pid: pid)
+    }
+    let now = Date().timeIntervalSince1970
+    let key = "\(trusted)|\(frontBid)|\(title ?? "")"
+    if !force && key == lastFocusKey && (now - lastFocusWrite) < 4.0 {
+        return
+    }
+    lastFocusKey = key
+    lastFocusWrite = now
+    var payload: [String: Any] = [
+        "ts": now,
+        "frontmost": frontBid,
+        "ax_trusted": trusted,
+    ]
+    if let title = title {
+        payload["title"] = title
+    } else {
+        payload["title"] = NSNull()
+    }
+    guard let data = try? JSONSerialization.data(withJSONObject: payload) else { return }
+    let tmp = t3FocusFile + ".tmp"
+    do {
+        try data.write(to: URL(fileURLWithPath: tmp), options: .atomic)
+        rename(tmp, t3FocusFile)
+    } catch {
+        try? FileManager.default.removeItem(atPath: tmp)
+    }
+}
+
 syncTitle()
+syncT3Focus(force: true)
+
+if isDaemon {
+    NSWorkspace.shared.notificationCenter.addObserver(
+        forName: NSWorkspace.didActivateApplicationNotification,
+        object: nil,
+        queue: .main
+    ) { _ in
+        syncT3Focus(force: true)
+    }
+}
 
 // Global Carbon hotkeys (no Accessibility permission required).
 let hotKeySignature: OSType = 0x4353504B  // "CSPK"
@@ -209,6 +309,10 @@ func registerHotKey(id: UInt32, keyCode: Int, modifiers: Int) {
 registerHotKey(id: 1, keyCode: kVK_ANSI_R, modifiers: controlKey | optionKey)
 registerHotKey(id: 2, keyCode: kVK_ANSI_R, modifiers: controlKey | optionKey | shiftKey)
 registerHotKey(id: 3, keyCode: kVK_ANSI_S, modifiers: controlKey | optionKey)
+
+Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { _ in
+    syncT3Focus()
+}
 
 Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { _ in
     syncTitle()
