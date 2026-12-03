@@ -262,9 +262,9 @@ WATCH_POLL_SECS = 0.5
 WATCH_MAX_AGE_SECS = 86400  # forget pending entries older than a day
 # How often the watcher checks whether the terminals it is holding summaries
 # for still exist. A tab closing is not an event anything reports, so it has
-# to be noticed by looking; every 20 polls keeps the `ps` cost negligible
-# while capping how long a dead tab can be polled at half a minute.
-RETIRE_EVERY_POLLS = 20
+# to be noticed by looking; every 60 polls (30s at 0.5s/poll) keeps the `ps`
+# cost negligible while capping how long a dead tab can be polled at half a minute.
+RETIRE_EVERY_POLLS = 60
 # A pending tint that will not paint is retried with this many polls between
 # attempts, doubling to the cap. Painting a tab can fail transiently
 # (osascript timeout, Terminal mid-redraw) and those retries must stay
@@ -2566,12 +2566,11 @@ def retire_dead(entries=None):
     the text stays in the queue so /spoken-recap can still replay it.
     """
     entries = load_queue() if entries is None else entries
-    alive = live_ttys()
-    booted = boot_time()
+    alive = None
+    booted = None
+    tty_checked = False
     t3_live = None
     t3_checked = False
-    if alive is None and booted is None:
-        return 0  # cannot prove anything is dead; leave the queue alone
     dead, retired = set(), 0
     for e in entries:
         tty = e.get("tty")
@@ -2587,6 +2586,12 @@ def retire_dead(entries=None):
                 dead.add(tty)
                 retired += 1
             continue
+        if not tty_checked:
+            alive = live_ttys()
+            booted = boot_time()
+            tty_checked = True
+        if alive is None and booted is None:
+            continue  # cannot prove this tty is dead; leave it alone
         # Either test alone leaves a hole: `ps` cannot tell that a live
         # ttys006 is a REUSED ttys006, and the boot clock says nothing
         # about a tab closed ten minutes ago.
