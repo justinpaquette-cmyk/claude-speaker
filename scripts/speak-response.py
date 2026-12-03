@@ -256,6 +256,7 @@ PLAN_STEPS_KEPT = 40
 WATCH_LOCK = os.path.join(CLAUDE_DIR, "scripts", ".tts-watch.lock")
 BADGE_FILE = os.path.join(CLAUDE_DIR, "tts-badge.txt")
 BADGE_HELPER = os.path.join(CLAUDE_DIR, "scripts", "speaking-badge")
+BADGE_LOCK = os.path.join(CLAUDE_DIR, "scripts", ".speaking-badge.lock")
 STAGE_EMOJI = {"green": "🟢", "yellow": "🟡", "red": "🔴"}
 WATCH_POLL_SECS = 0.5
 WATCH_MAX_AGE_SECS = 86400  # forget pending entries older than a day
@@ -732,6 +733,18 @@ def active_say_pid():
         with open(PID_FILE) as f:
             pid = int(f.read().strip())
     except (OSError, ValueError):
+        return None
+    if pid <= 0:
+        return None
+    # Fast-path liveness check without forking `ps` when the previous `say`
+    # already exited and left a stale PID in PID_FILE.
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return None
+    except PermissionError:
+        pass
+    except OSError:
         return None
     try:
         out = subprocess.run(["ps", "-p", str(pid), "-o", "etime=,command="],
@@ -2157,7 +2170,15 @@ def _asking_tints():
 
 def still_speaking(pid):
     """True while `pid` is a live `say` — pids get reused, so check the name."""
-    if not isinstance(pid, int):
+    if not isinstance(pid, int) or pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        pass
+    except OSError:
         return False
     try:
         out = subprocess.run(["ps", "-p", str(pid), "-o", "comm="],
@@ -2367,10 +2388,19 @@ def _t3_front_window_title():
     return None
 
 
+_T3_TITLE_CACHE = (None, None, 0.0)
+_T3_TITLE_CACHE_TTL = 5.0
+
+
 def _resolve_t3_window_title(win_title):
     """Map T3 Code's window title (`<project> / <threadTitle>`) to `t3:<id>`."""
+    global _T3_TITLE_CACHE
     if not win_title or not os.path.exists(T3_DB):
         return None
+    now = time.time()
+    cached_title, cached_val, cached_ts = _T3_TITLE_CACHE
+    if cached_title == win_title and (now - cached_ts) < _T3_TITLE_CACHE_TTL:
+        return cached_val
     con = None
     try:
         con = sqlite3.connect(f"file:{T3_DB}?mode=ro", uri=True, timeout=1.0)
@@ -2421,7 +2451,9 @@ def _resolve_t3_window_title(win_title):
             cand = (tier, mlen, recency, tid)
             if best is None or cand > best:
                 best = cand
-        return f"t3:{best[3]}" if best else None
+        res = f"t3:{best[3]}" if best else None
+        _T3_TITLE_CACHE = (win_title, res, now)
+        return res
     except sqlite3.Error:
         return None
     finally:
@@ -2925,6 +2957,26 @@ def speak_on_focus(tty, queued):
         spawn_badge_clear(proc.pid)
 
 
+def _badge_running():
+    """True if speaking-badge currently holds its single-instance flock."""
+    if os.path.exists(BADGE_LOCK):
+        try:
+            with open(BADGE_LOCK, "r+") as f:
+                try:
+                    fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except OSError:
+                    return True
+                fcntl.flock(f, fcntl.LOCK_UN)
+                return False
+        except OSError:
+            pass
+    try:
+        return bool(subprocess.run(["pgrep", "-f", "speaking-badge"],
+                                   capture_output=True).stdout.strip())
+    except OSError:
+        return False
+
+
 def badge(text, session_id=None):
     """Show `text` in the menu bar, or clear it with None.
 
@@ -2944,14 +2996,19 @@ def badge(text, session_id=None):
     if not os.access(BADGE_HELPER, os.X_OK):
         return  # not built (no swiftc at install time) — nothing to show it
     try:
-        with open(BADGE_FILE, "w", encoding="utf-8") as f:
-            f.write(text)
+        prev = None
+        try:
+            with open(BADGE_FILE, encoding="utf-8") as f:
+                prev = f.read()
+        except OSError:
+            pass
+        if prev != text:
+            with open(BADGE_FILE, "w", encoding="utf-8") as f:
+                f.write(text)
     except OSError:
         return
     try:
-        running = subprocess.run(["pgrep", "-f", "speaking-badge"],
-                                 capture_output=True).stdout.strip()
-        if not running:
+        if not _badge_running():
             subprocess.Popen([BADGE_HELPER], stdout=subprocess.DEVNULL,
                              stderr=subprocess.DEVNULL, start_new_session=True)
     except OSError:

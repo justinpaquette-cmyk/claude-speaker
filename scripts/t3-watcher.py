@@ -27,7 +27,7 @@ LOCK_FILE = os.path.join(CLAUDE_DIR, "scripts", ".tts-t3-watch.lock")
 STATE_FILE = os.path.join(CLAUDE_DIR, "tts-t3-state.json")
 T3_DB = os.environ.get("T3_DB") or os.path.expanduser("~/.t3/userdata/statev2.sqlite")
 
-POLL_SECS = 0.25
+POLL_SECS = 0.5
 STREAM_SETTLE_SECS = 4.0
 USER_CMD_WINDOW_SECS = 30.0
 MAX_SEEN_RUNS = 1000
@@ -222,9 +222,31 @@ def _deliver(payload):
         _log(f"failed to spawn speaker: {exc}")
 
 
-def scan_once(db_path, seen_runs, seen_user_msgs):
+def _is_top_level_thread(con, thread_id):
+    """Return (title, project_id, payload_json) if `thread_id` is a live top-level
+    T3 thread, or None if it is deleted, archived, or a delegated subagent."""
+    if not thread_id or thread_id.startswith("thread:delegated-task:"):
+        return None
+    row = con.execute(
+        """
+        SELECT title, project_id, payload_json
+        FROM orchestration_v2_projection_threads
+        WHERE thread_id = ?
+          AND deleted_at IS NULL
+          AND archived_at IS NULL
+          AND json_extract(payload_json, '$.lineage.parentThreadId') IS NULL
+        """,
+        (thread_id,),
+    ).fetchone()
+    return row
+
+
+def scan_once(db_path, seen_runs, seen_user_msgs, cursor=None):
     """Check for new user voice commands (shh/rr) and newly completed top-level
     T3 runs, delivering each one.
+
+    `cursor` is an optional mutable dict persisting `last_msg_rowid` across polls
+    so the hot path avoids full-table scans when T3 streams tokens to the WAL.
 
     Returns (seen_runs, seen_user_msgs, delivered_count, deferred_bool).
     """
@@ -232,6 +254,7 @@ def scan_once(db_path, seen_runs, seen_user_msgs):
     seen_user_set = set(seen_user_msgs)
     delivered = 0
     deferred = False
+    state_dirty = False
     con = None
     try:
         con = _open_ro(db_path)
@@ -239,116 +262,140 @@ def scan_once(db_path, seen_runs, seen_user_msgs):
 
         # 1. Catch user voice commands (`shh`, `hush`, `stop`, `rr ...`) even
         # for providers whose T3 harness doesn't invoke pre-submit hooks.
+        # Uses rowid watermarking (~0.02ms) instead of scanning all messages.
         try:
-            urows = con.execute(
-                """
-                SELECT m.message_id, m.thread_id, m.created_at,
-                       json_extract(m.payload_json, '$.text')
-                FROM orchestration_v2_projection_messages m
-                JOIN orchestration_v2_projection_threads t ON m.thread_id = t.thread_id
-                WHERE m.role = 'user'
-                  AND COALESCE(json_extract(m.payload_json, '$.createdBy'), 'user') = 'user'
-                  AND t.deleted_at IS NULL
-                  AND t.archived_at IS NULL
-                  AND m.thread_id NOT LIKE 'thread:delegated-task:%'
-                  AND json_extract(t.payload_json, '$.lineage.parentThreadId') IS NULL
-                ORDER BY m.created_at DESC
-                LIMIT 30
-                """
-            ).fetchall()
-            new_urows = [r for r in reversed(urows) if r[0] and r[0] not in seen_user_set]
-            for msg_id, thread_id, created_at, text in new_urows:
-                seen_user_msgs.append(msg_id)
-                seen_user_set.add(msg_id)
-                _save_state(seen_runs, seen_user_msgs)
-                msg_ts = _parse_iso_ts(created_at)
-                if msg_ts is not None and (now - msg_ts) > USER_CMD_WINDOW_SECS:
-                    continue
-                if isinstance(text, str) and _looks_like_user_cmd(text):
+            max_rowid = con.execute(
+                "SELECT COALESCE(MAX(rowid), 0) FROM orchestration_v2_projection_messages"
+            ).fetchone()[0]
+            last_rowid = cursor.get("last_msg_rowid") if isinstance(cursor, dict) else None
+            if last_rowid is None or max_rowid < last_rowid:
+                last_rowid = max(0, max_rowid - 30)
+            if max_rowid > last_rowid:
+                urows = con.execute(
+                    """
+                    SELECT rowid, message_id, thread_id, created_at,
+                           json_extract(payload_json, '$.text'),
+                           COALESCE(json_extract(payload_json, '$.createdBy'), 'user')
+                    FROM orchestration_v2_projection_messages
+                    WHERE rowid > ? AND role = 'user'
+                    ORDER BY rowid ASC
+                    """,
+                    (last_rowid,),
+                ).fetchall()
+                for _rid, msg_id, thread_id, created_at, text, created_by in urows:
+                    if not msg_id or msg_id in seen_user_set:
+                        continue
+                    seen_user_msgs.append(msg_id)
+                    seen_user_set.add(msg_id)
+                    state_dirty = True
+                    if created_by != "user":
+                        continue
+                    msg_ts = _parse_iso_ts(created_at)
+                    if msg_ts is not None and (now - msg_ts) > USER_CMD_WINDOW_SECS:
+                        continue
+                    if not (isinstance(text, str) and _looks_like_user_cmd(text)):
+                        continue
+                    if _is_top_level_thread(con, thread_id) is None:
+                        continue
+                    _save_state(seen_runs, seen_user_msgs)
+                    state_dirty = False
                     _run_repeat_hook(thread_id, text)
+            if isinstance(cursor, dict):
+                cursor["last_msg_rowid"] = max_rowid
         except sqlite3.Error as exc:
             _log(f"user cmd scan error: {exc}")
 
         # 2. Deliver newly completed top-level assistant runs.
-        projects = {}
-        try:
-            for pid, name, root in con.execute(
-                "SELECT project_id, title, workspace_root FROM projection_projects"
-            ):
-                projects[pid] = name or (os.path.basename(root.rstrip("/")) if root else "")
-        except sqlite3.Error:
-            pass
-
+        # Query runs alone first (no thread join / json_extract on already-seen
+        # rows), then resolve thread/project metadata only for unseen runs.
         rows = con.execute(
             """
-            SELECT r.run_id, r.thread_id, r.provider, r.completed_at,
-                   t.title, t.project_id, t.payload_json
-            FROM orchestration_v2_projection_runs r
-            JOIN orchestration_v2_projection_threads t ON r.thread_id = t.thread_id
-            WHERE r.status = 'completed'
-              AND t.deleted_at IS NULL
-              AND t.archived_at IS NULL
-              AND r.thread_id NOT LIKE 'thread:delegated-task:%'
-              AND json_extract(t.payload_json, '$.lineage.parentThreadId') IS NULL
-            ORDER BY r.completed_at DESC
+            SELECT run_id, thread_id, provider, completed_at
+            FROM orchestration_v2_projection_runs
+            WHERE status = 'completed'
+            ORDER BY completed_at DESC
             LIMIT 50
             """
         ).fetchall()
 
         unseen = [row for row in reversed(rows) if row[0] not in seen_set]
-        now = time.time()
-        for run_id, thread_id, provider, completed_at, title, project_id, tpj in unseen:
-            msgs = con.execute(
-                """
-                SELECT streaming, payload_json
-                FROM orchestration_v2_projection_messages
-                WHERE run_id = ? AND role = 'assistant'
-                ORDER BY created_at ASC
-                """,
-                (run_id,),
-            ).fetchall()
+        if unseen:
+            projects = None
+            now = time.time()
+            for run_id, thread_id, provider, completed_at in unseen:
+                tinfo = _is_top_level_thread(con, thread_id)
+                if tinfo is None:
+                    seen_runs.append(run_id)
+                    seen_set.add(run_id)
+                    state_dirty = True
+                    continue
+                title, project_id, tpj = tinfo
 
-            comp_ts = _parse_iso_ts(completed_at)
-            still_streaming = any(m[0] for m in msgs)
-            if still_streaming and comp_ts is not None and (now - comp_ts) < STREAM_SETTLE_SECS:
-                deferred = True
-                continue
+                msgs = con.execute(
+                    """
+                    SELECT streaming, payload_json
+                    FROM orchestration_v2_projection_messages
+                    WHERE run_id = ? AND role = 'assistant'
+                    ORDER BY created_at ASC
+                    """,
+                    (run_id,),
+                ).fetchall()
 
-            final_text = ""
-            for _streaming, mpj in msgs:
-                try:
-                    txt = (json.loads(mpj).get("text") or "").strip()
-                except (ValueError, TypeError):
-                    txt = ""
-                if txt:
-                    final_text = txt
+                comp_ts = _parse_iso_ts(completed_at)
+                still_streaming = any(m[0] for m in msgs)
+                if still_streaming and comp_ts is not None and (now - comp_ts) < STREAM_SETTLE_SECS:
+                    deferred = True
+                    continue
 
-            seen_runs.append(run_id)
-            seen_set.add(run_id)
+                final_text = ""
+                for _streaming, mpj in msgs:
+                    try:
+                        txt = (json.loads(mpj).get("text") or "").strip()
+                    except (ValueError, TypeError):
+                        txt = ""
+                    if txt:
+                        final_text = txt
+
+                seen_runs.append(run_id)
+                seen_set.add(run_id)
+                _save_state(seen_runs, seen_user_msgs)
+                state_dirty = False
+
+                if not final_text:
+                    continue
+
+                if projects is None:
+                    projects = {}
+                    try:
+                        for pid, name, root in con.execute(
+                            "SELECT project_id, title, workspace_root FROM projection_projects"
+                        ):
+                            projects[pid] = name or (os.path.basename(root.rstrip("/")) if root else "")
+                    except sqlite3.Error:
+                        pass
+
+                project = projects.get(project_id) or ""
+                if not project:
+                    try:
+                        wt = json.loads(tpj).get("worktreePath") or ""
+                        project = os.path.basename(wt.rstrip("/")) if wt else "T3"
+                    except (ValueError, TypeError):
+                        project = "T3"
+
+                _log(f"deliver {provider} | {title!r} | run={run_id} | chars={len(final_text)}")
+                _deliver({
+                    "session_id": thread_id,
+                    "text": final_text,
+                    "project": project,
+                    "name": (title or project).strip(),
+                    "tty": f"t3:{thread_id}",
+                    "term": "T3Code",
+                    "completed_at": comp_ts,
+                })
+                delivered += 1
+
+        if state_dirty:
             _save_state(seen_runs, seen_user_msgs)
-
-            if not final_text:
-                continue
-
-            project = projects.get(project_id) or ""
-            if not project:
-                try:
-                    wt = json.loads(tpj).get("worktreePath") or ""
-                    project = os.path.basename(wt.rstrip("/")) if wt else "T3"
-                except (ValueError, TypeError):
-                    project = "T3"
-
-            _log(f"deliver {provider} | {title!r} | run={run_id} | chars={len(final_text)}")
-            _deliver({
-                "session_id": thread_id,
-                "text": final_text,
-                "project": project,
-                "name": (title or project).strip(),
-                "tty": f"t3:{thread_id}",
-                "term": "T3Code",
-                "completed_at": comp_ts,
-            })
-            delivered += 1
     except sqlite3.Error as exc:
         _log(f"db scan error: {exc}")
     finally:
@@ -392,12 +439,15 @@ def main():
 
     last_sig = None
     deferred = False
+    cursor = {}
     _log(f"watching {T3_DB}")
     while not _STOP:
         if os.path.exists(T3_DB):
             sig = _db_signature(T3_DB)
             if sig != last_sig or deferred:
-                seen_runs, seen_user_msgs, _n, deferred = scan_once(T3_DB, seen_runs, seen_user_msgs)
+                seen_runs, seen_user_msgs, _n, deferred = scan_once(
+                    T3_DB, seen_runs, seen_user_msgs, cursor=cursor
+                )
                 last_sig = sig
         time.sleep(POLL_SECS)
     return 0
