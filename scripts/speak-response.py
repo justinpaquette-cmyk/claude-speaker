@@ -2948,7 +2948,8 @@ def speak_on_focus(tty, queued):
             e["spoken"] = True
     if not save_queue(entries):
         return
-    tint_stop(tty)
+    if not is_t3_target(tty):
+        tint_stop(tty)
     badge("🔊 " + (window[0].get("name") or ""), window[0].get("session"))
     # A call cutting this off returns the whole claimed set — window AND
     # the entries it counted as skipped — to waiting, since the click that
@@ -2959,6 +2960,8 @@ def speak_on_focus(tty, queued):
     if tint_start(tty, window[0].get("term"), rgb, proc.pid):
         spawn_untinter(tty)
     else:
+        if is_t3_target(tty):
+            tint_stop(tty)
         spawn_badge_clear(proc.pid)
 
 
@@ -3198,8 +3201,17 @@ def start_say(session_id, text, unspeak=None):
     Every readout in this file goes through here, so the guard is not
     something a new speaking path can forget to opt into — the reason this
     is a helper rather than three lines repeated at each site.
+
+    Execs `say` via `taskpolicy -a -t 0 -l 0` (application QoS, highest
+    throughput/lowest latency tier) so macOS does not clamp `say` under
+    LaunchAgent daemon QoS or preempt its 10.67ms CoreAudio IOProc during
+    foreground app tab-switch bursts. `taskpolicy` execs in-place so
+    `proc.pid` is `/usr/bin/say` directly.
     """
-    proc = subprocess.Popen(say_argv(session_id, text),
+    argv = say_argv(session_id, text)
+    if os.access("/usr/sbin/taskpolicy", os.X_OK):
+        argv = ["/usr/sbin/taskpolicy", "-a", "-t", "0", "-l", "0", *argv]
+    proc = subprocess.Popen(argv,
                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                             start_new_session=True)
     try:
