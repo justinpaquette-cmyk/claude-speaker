@@ -229,7 +229,9 @@ def replay_turn(payload, kind):
         return "repeat: nothing said in this session yet"
     session_id = t3_tid or payload.get("session_id")
     mode = module.resolve_mode(session_id)
-    if kind == "inverse":
+    if kind == "summary":
+        target = "summary"
+    elif kind == "inverse":
         target = "summary" if mode == "full" else "full"
     else:
         target = "full"
@@ -240,11 +242,12 @@ def replay_turn(payload, kind):
         return "repeat: nothing to say"
     title = t3_title or module.session_name(session_id)
     name = (module.humanize(title) if title
-            else module.speak_name(os.path.basename(payload.get("cwd") or "")))
+            else module.speak_name(payload.get("project")
+                                   or os.path.basename(payload.get("cwd") or "")))
     module.badge("🔊 " + name, session_id)
     proc = module.start_say(session_id, f"{name}: {spoken}")
-    tty = f"t3:{t3_tid}" if t3_tid else module.owning_tty()
-    term = "T3Code" if t3_tid else (os.environ.get("TERM_PROGRAM") or "")
+    tty = payload.get("tty") or (f"t3:{t3_tid}" if t3_tid else module.owning_tty())
+    term = payload.get("term") or ("T3Code" if t3_tid else (os.environ.get("TERM_PROGRAM") or ""))
     if module.tint_start(tty, term, module.resolve_tab_color(session_id), proc.pid):
         module.spawn_untinter(tty)
     else:
@@ -302,7 +305,141 @@ def recap_args(kind, session_id, arg=None):
     return ["--status"] + mine
 
 
+def _find_claude_transcript(session_id):
+    """Locate ~/.claude/projects/*/<session_id>.jsonl if it exists."""
+    if not session_id:
+        return ""
+    projects_dir = os.path.join(CLAUDE_DIR, "projects")
+    try:
+        for entry in os.scandir(projects_dir):
+            if not entry.is_dir():
+                continue
+            cand = os.path.join(entry.path, f"{session_id}.jsonl")
+            if os.path.exists(cand):
+                return cand
+    except OSError:
+        pass
+    return ""
+
+
+def _resolve_hotkey_target(module):
+    """Pick the best replay target when triggered from a global hotkey or
+    menu-bar item (outside any hook):
+      1. Focused T3 Code thread (when T3 Code is frontmost)
+      2. Focused Terminal.app / iTerm2 tab's most recent queue entry
+      3. Most recent queue entry overall (so Ctrl+Opt+R works from any app)
+      4. Last opened T3 Code thread if queue is empty
+    """
+    focused = module.focused_tty()
+    entries = module.load_queue()
+
+    if focused and module.is_t3_target(focused):
+        tid = focused[3:]
+        return {"t3_thread_id": tid, "session_id": tid,
+                "tty": focused, "term": "T3Code"}
+
+    if focused:
+        for e in reversed(entries):
+            if e.get("tty") == focused:
+                sid = e.get("session") or ""
+                return {"session_id": sid, "tty": focused,
+                        "term": e.get("term") or "",
+                        "project": e.get("project") or "",
+                        "transcript_path": _find_claude_transcript(sid)}
+
+    if entries:
+        e = entries[-1]
+        tty = e.get("tty") or ""
+        sid = e.get("session") or ""
+        if module.is_t3_target(tty):
+            tid = tty[3:]
+            return {"t3_thread_id": tid, "session_id": sid or tid,
+                    "tty": tty, "term": "T3Code"}
+        return {"session_id": sid, "tty": tty or None,
+                "term": e.get("term") or "",
+                "project": e.get("project") or "",
+                "transcript_path": _find_claude_transcript(sid)}
+
+    t3 = module.t3_focused_thread()
+    if t3 and module.is_t3_target(t3):
+        tid = t3[3:]
+        return {"t3_thread_id": tid, "session_id": tid,
+                "tty": t3, "term": "T3Code"}
+    return {}
+
+
+def run_hotkey(action):
+    """Execute a 0-token voice command triggered by a global hotkey or
+    menu-bar click (`latest`, `full`, `inverse`, `all`, `stop`)."""
+    action = (action or "").strip().lower()
+    if action == "stop":
+        print(stop_speaking())
+        return 0
+
+    if busy():
+        stop_speaking()
+
+    if action == "all":
+        if not os.path.exists(RECAP):
+            print("repeat: tts-recap.py is not installed")
+            return 1
+        out = subprocess.run([sys.executable, RECAP],
+                             capture_output=True, text=True, timeout=20)
+        print((out.stdout or out.stderr or "repeat: nothing to replay").strip())
+        return 0
+
+    try:
+        module = speaker_module()
+    except (OSError, ValueError, ImportError, AttributeError) as exc:
+        print(f"repeat: could not load speaker module ({exc})")
+        return 1
+
+    target = _resolve_hotkey_target(module)
+    if not target:
+        print("repeat: nothing to replay")
+        return 0
+
+    if action in ("full", "inverse"):
+        print(replay_turn(target, action))
+        return 0
+
+    # `latest`: prefer the latest queued summary for this target (marking it
+    # spoken + flashing the speaking tint), else read the last turn directly
+    # from T3 SQLite / transcript so Ctrl+Opt+R works even when fallback=off.
+    entries = module.load_queue()
+    sid = target.get("session_id")
+    tty = target.get("tty")
+    match = None
+    for e in reversed(entries):
+        if (sid and e.get("session") == sid) or (tty and e.get("tty") == tty):
+            match = e
+            break
+    if match and match.get("text"):
+        name = match.get("name") or module.speak_name(match.get("project") or "")
+        e_sid = match.get("session") or sid
+        e_tty = match.get("tty") or tty
+        e_term = match.get("term") or target.get("term") or ""
+        module.badge("🔊 " + name, e_sid)
+        proc = module.start_say(e_sid, f"{name}: {match['text']}")
+        if module.tint_start(e_tty, e_term, module.resolve_tab_color(e_sid), proc.pid):
+            module.spawn_untinter(e_tty)
+        else:
+            module.spawn_badge_clear(proc.pid)
+        if not match.get("spoken"):
+            match["spoken"] = True
+            module.save_queue(entries)
+        print(f"replaying latest: [{match.get('project')}] {match['text']}")
+        return 0
+
+    print(replay_turn(target, "summary"))
+    return 0
+
+
 def main():
+    if "--hotkey" in sys.argv:
+        idx = sys.argv.index("--hotkey")
+        action = sys.argv[idx + 1] if idx + 1 < len(sys.argv) else "latest"
+        return run_hotkey(action)
     try:
         payload = json.load(sys.stdin)
     except (json.JSONDecodeError, ValueError):

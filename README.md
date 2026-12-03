@@ -215,8 +215,14 @@ CLAUDE_DIR=/tmp/iso python3 scripts/tts-recap.py --status
 - **T3 Code universal watcher (`scripts/t3-watcher.py`):** runs as LaunchAgent `com.claude-speaker.t3` and watches `~/.t3/userdata/statev2.sqlite` (zero-CPU idle `stat()` polling). Speaks completed top-level turns across **every** T3 provider (Claude, Cursor, Antigravity/Gemini, Codex), announces real T3 thread titles, and skips delegated subagent threads.
 - **Instant click-to-talk:** focus tracking reads T3's `opens.openedAt` timestamp, so clicking a waiting thread in the sidebar speaks immediately instead of waiting for activity — and background threads stay silent until you focus them.
 - **Live sidebar thread colors:** installs the minimal `Claude Speaker` theme (`~/.t3/userdata/themes/claude-speaker.json`) and dynamically injects `[data-thread-item*="<id>"]` CSS — **blue** while speaking, **green → yellow (30s) → red (5m)** while waiting, cleared once heard. If you already use a custom T3 theme, select **Claude Speaker** in T3 Settings to enable row tints.
-- **Universal `shh` / `rr` / `rr full`:** wired via zero-token pre-submit hooks in Claude (`~/.claude/settings.json`), Cursor (`~/.cursor/hooks.json` via `scripts/cursor-hook.py`), and Antigravity/Gemini (`~/.gemini/config/hooks.json` via `scripts/agy-hook.py`) **plus** a universal T3 SQLite command watcher inside `t3-watcher.py` — so `shh` stops the voice immediately and `rr` / `rr full` replay even in providers whose T3 harness doesn't invoke pre-submit hooks.
-- **Standalone Cursor IDE / CLI:** `scripts/cursor-hook.py` hooks `beforeSubmitPrompt`, `afterAgentResponse`, and `stop` in `~/.cursor/hooks.json` (automatically yielding inside T3 Code so turns never double-speak), and installs `~/.cursor/rules/claude-speaker.mdc` (for Cursor IDE global rules across projects, you can also paste `claude-md-snippet.md` into **Customize → Rules → User Rules**).
+- **Universal `shh` / `rr` / `rr full` — and true 0-token global hotkeys:**
+  - **Global macOS hotkeys + clickable menu-bar actions (`com.claude-speaker.hotkeys`):** works in **every** app and **every** provider with **0 tokens** and **no Accessibility permission needed** (Carbon `RegisterEventHotKey`):
+    - **`⌃⌥R`** — replay last summary (`rr`) of the focused T3 thread / terminal (or most recent summary from any app)
+    - **`⌃⌥⇧R`** — replay full last response (`rr full`)
+    - **`⌃⌥S`** — stop speaking immediately (`shh`)
+    - Click the `🔈` / `🔊` menu-bar icon for the same actions plus `Replay All Unplayed (rr all)`.
+  - **In-chat commands:** zero-token pre-submit hooks work in Claude Code (`~/.claude/settings.json`), Antigravity/Gemini (`~/.gemini/config/hooks.json`), and standalone Cursor IDE/CLI (`~/.cursor/hooks.json`). *(Note: T3 Code's bundled `@cursor/sdk` discards `beforeSubmitPrompt`'s `{continue: false}` upstream, and Codex in T3 has no pre-submit hook — so typed `rr`/`shh` there still work via `t3-watcher.py` but spend a model turn; use `⌃⌥R` / `⌃⌥⇧R` / `⌃⌥S` for 0 tokens in T3 Cursor & Codex.)*
+- **Cursor (T3 Code + standalone IDE / CLI):** `scripts/cursor-hook.py` hooks `beforeSubmitPrompt`, `afterAgentResponse`, and `stop` in `~/.cursor/hooks.json` (automatically yielding inside T3 Code so turns never double-speak), installs `~/.cursor/skills/claude-speaker/SKILL.md` (`alwaysApply: true`, which T3 Code's embedded Cursor SDK promotes to a global always-applied rule across every workspace), and installs `~/.cursor/rules/claude-speaker.mdc` for standalone Cursor CLI/IDE.
 - **Codex & Antigravity / Gemini:** appends the `🔊` spoken-summary convention to `~/.codex/AGENTS.md` and `~/.gemini/GEMINI.md` and links T3's Antigravity provider configs automatically.
 - **Summary-only by default (`fallback off`):** in `summary` mode, turns without an explicit `🔊` line stay silent rather than reading raw engineering prose out loud. Run `/tts fallback on [global]` if you want non-`🔊` turns read out, or type `rr full` any time to hear the full response on demand.
 
@@ -228,7 +234,9 @@ macOS (uses `/usr/bin/say` and `afplay`), Claude Code, Python 3. Xcode Command L
 
 ```bash
 launchctl bootout "gui/$(id -u)/com.claude-speaker.t3" 2>/dev/null || true
+launchctl bootout "gui/$(id -u)/com.claude-speaker.hotkeys" 2>/dev/null || true
 rm -f ~/Library/LaunchAgents/com.claude-speaker.t3.plist \
+   ~/Library/LaunchAgents/com.claude-speaker.hotkeys.plist \
    ~/.t3/userdata/themes/claude-speaker.json \
    ~/.claude/scripts/speak-response.py ~/.claude/scripts/tts-recap.py \
    ~/.claude/scripts/repeat-hook.py ~/.claude/scripts/t3-watcher.py \
@@ -239,7 +247,7 @@ rm -f ~/Library/LaunchAgents/com.claude-speaker.t3.plist \
    ~/.claude/commands/spoken-recap.md \
    ~/.cursor/rules/claude-speaker.mdc \
    ~/.claude/tts-state.json ~/.claude/tts-queue.jsonl
-rm -rf ~/.claude/tts-sessions ~/.claude/tts-tabcolor ~/.claude/tts-asking
+rm -rf ~/.claude/tts-sessions ~/.claude/tts-tabcolor ~/.claude/tts-asking ~/.cursor/skills/claude-speaker
 ```
 
 Then remove the hook entries from `~/.claude/settings.json` (and `~/.cursor/hooks.json` / `~/.gemini/config/hooks.json` if installed) and the "Spoken Summary (TTS)" section from `~/.claude/CLAUDE.md` (and `~/.gemini/GEMINI.md`).

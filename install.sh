@@ -154,6 +154,14 @@ if [[ "$CHECK" == 1 ]]; then
     fi
   done
   echo
+  if [[ -x "$HOME/.claude/scripts/speaking-badge" ]]; then
+    if [[ "$(launchctl list com.claude-speaker.hotkeys 2>/dev/null || true)" == *'"PID"'* ]]; then
+      printf '  %-28s running\n' "hotkeys menu-bar agent"
+    else
+      printf '  %-28s NOT RUNNING (re-run install.sh)\n' "hotkeys menu-bar agent"
+      bad=1
+    fi
+  fi
   if [[ -d "$HOME/.t3/userdata" ]]; then
     if [[ "$(launchctl list com.claude-speaker.t3 2>/dev/null || true)" == *'"PID"'* ]]; then
       printf '  %-28s running\n' "t3-watcher LaunchAgent"
@@ -166,6 +174,14 @@ if [[ "$CHECK" == 1 ]]; then
     else
       printf '  %-28s MISSING (re-run install.sh)\n' "t3-code sidebar theme"
       bad=1
+    fi
+    if [[ -d "$HOME/.cursor" ]]; then
+      if [[ -f "$HOME/.cursor/skills/claude-speaker/SKILL.md" ]]; then
+        printf '  %-28s installed\n' "cursor global skill rule"
+      else
+        printf '  %-28s MISSING (re-run install.sh)\n' "cursor global skill rule"
+        bad=1
+      fi
     fi
     echo
   fi
@@ -239,16 +255,64 @@ else
   echo "WARNING: no C compiler (install Xcode Command Line Tools) — speech will play even during calls" >&2
 fi
 
-# Build the menu-bar indicator. Optional: without it, colors and speech
-# still work, there is just nothing in the top bar.
+# Build the menu-bar indicator + 0-token global hotkey controller. Optional:
+# without it, colors and speech still work, there is just nothing in the top bar.
 if command -v swiftc >/dev/null 2>&1; then
-  if swiftc -O -o ~/.claude/scripts/speaking-badge "$REPO_DIR/scripts/speaking-badge.swift"; then
-    echo "Built ~/.claude/scripts/speaking-badge (menu-bar indicator)"
+  BADGE_TMP="$HOME/.claude/scripts/speaking-badge.new.$$"
+  if swiftc -O -framework AppKit -framework Carbon -o "$BADGE_TMP" "$REPO_DIR/scripts/speaking-badge.swift"; then
+    mv -f "$BADGE_TMP" "$HOME/.claude/scripts/speaking-badge"
+    echo "Built ~/.claude/scripts/speaking-badge (menu-bar indicator + global hotkeys: Ctrl+Opt+R / Shift+R / S)"
+
+    mkdir -p "$HOME/Library/LaunchAgents"
+    HK_PLIST="$HOME/Library/LaunchAgents/com.claude-speaker.hotkeys.plist"
+    UID_NUM="$(id -u)"
+    cat > "$HK_PLIST" <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.claude-speaker.hotkeys</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>${HOME}/.claude/scripts/speaking-badge</string>
+    <string>--daemon</string>
+  </array>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PATH</key>
+    <string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+  </dict>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <true/>
+  <key>ThrottleInterval</key>
+  <integer>5</integer>
+  <key>StandardErrorPath</key>
+  <string>/tmp/claude-speaker-hotkeys.log</string>
+  <key>StandardOutPath</key>
+  <string>/tmp/claude-speaker-hotkeys.log</string>
+</dict>
+</plist>
+PLIST
+    launchctl bootout "gui/$UID_NUM/com.claude-speaker.hotkeys" 2>/dev/null || true
+    pkill -f 'speaking-badge' 2>/dev/null || true
+    for _ in 1 2 3 4 5 6; do
+      pgrep -qf 'speaking-badge' || break
+      sleep 0.2
+    done
+    if launchctl bootstrap "gui/$UID_NUM" "$HK_PLIST" 2>/dev/null; then
+      echo "Loaded LaunchAgent com.claude-speaker.hotkeys (0-token hotkeys: Ctrl+Opt+R, Ctrl+Opt+Shift+R, Ctrl+Opt+S)"
+    else
+      echo "WARNING: could not load $HK_PLIST — load it manually with: launchctl bootstrap gui/$UID_NUM $HK_PLIST" >&2
+    fi
   else
-    echo "WARNING: speaking-badge failed to build — no menu-bar indicator" >&2
+    rm -f "$BADGE_TMP"
+    echo "WARNING: speaking-badge failed to build — no menu-bar indicator or global hotkeys" >&2
   fi
 else
-  echo "WARNING: no swiftc — no menu-bar indicator (everything else works)" >&2
+  echo "WARNING: no swiftc — no menu-bar indicator or global hotkeys (everything else works)" >&2
 fi
 
 # Register the hooks in ~/.claude/settings.json (merge, never clobber).
@@ -398,6 +462,21 @@ PY
     echo "Installed Cursor spoken-summary rule at $CURSOR_RULE"
   else
     echo "Cursor spoken-summary rule already present at $CURSOR_RULE"
+  fi
+
+  # T3 Code's embedded Cursor SDK restricts LocalCursorRulesService to workspace roots
+  # (stripping ~/.cursor/rules/*.mdc), but promotes user-global skills with `alwaysApply: true`
+  # in ~/.cursor/skills/<name>/SKILL.md to global always-applied rules across every workspace.
+  mkdir -p "$HOME/.cursor/skills/claude-speaker"
+  CURSOR_SKILL_RULE="$HOME/.cursor/skills/claude-speaker/SKILL.md"
+  if [[ ! -f "$CURSOR_SKILL_RULE" ]]; then
+    {
+      printf -- "---\nname: claude-speaker\ndescription: Spoken one-line summary convention for claude-speaker\nalwaysApply: true\n---\n"
+      cat "$REPO_DIR/claude-md-snippet.md"
+    } > "$CURSOR_SKILL_RULE"
+    echo "Installed Cursor global always-apply skill rule at $CURSOR_SKILL_RULE"
+  else
+    echo "Cursor global always-apply skill rule already present at $CURSOR_SKILL_RULE"
   fi
 fi
 

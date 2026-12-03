@@ -49,6 +49,12 @@ def _cache_path(conv_id):
 
 
 def handle_repeat(raw):
+    # Inside T3 Code with t3-watcher.py alive, @cursor/sdk discards
+    # beforeSubmitPrompt's {continue: false} anyway and t3-watcher.py already
+    # handles typed `rr`/`shh` once from statev2.sqlite. Yield here so typed
+    # commands don't double-fire. (Use Ctrl+Opt+R / Shift+R / S for 0-token.)
+    if _in_t3_code() and _t3_watcher_alive():
+        return {"continue": True}
     if not os.path.exists(REPEAT_HOOK):
         return {"continue": True}
     ws = raw.get("workspace_roots") or []
