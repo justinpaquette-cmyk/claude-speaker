@@ -97,6 +97,7 @@ app.setActivationPolicy(.accessory)
 
 let actions = MenuActions()
 let statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+statusItem.autosaveName = "com.claude-speaker.badge"
 
 let menu = NSMenu()
 let statusHeader = NSMenuItem(title: "Idle", action: nil, keyEquivalent: "")
@@ -127,16 +128,34 @@ menu.addItem(itemAll)
 
 statusItem.menu = menu
 
+// Compact title for the menu bar so MacBook Pro notches don't clip it;
+// the full text lives in the dropdown header and button tooltip.
+func compactTitle(_ full: String) -> String {
+    if full.hasPrefix("🔊") { return "🔊" }
+    if full.hasPrefix("🟣") { return "🟣" }
+    for dot in ["🔴", "🟡", "🟢"] {
+        if full.hasPrefix(dot) {
+            let digits = full.dropFirst(dot.count).trimmingCharacters(in: .whitespaces)
+                .prefix(while: { $0.isNumber })
+            return digits.isEmpty ? dot : "\(dot)\(digits)"
+        }
+    }
+    return full.count <= 6 ? full : String(full.prefix(5)) + "…"
+}
+
 func syncTitle() {
     if let text = currentText() {
-        if statusItem.button?.title != text {
-            statusItem.button?.title = text
+        let short = compactTitle(text)
+        if statusItem.button?.title != short {
+            statusItem.button?.title = short
         }
+        statusItem.button?.toolTip = text
         statusHeader.title = text
     } else if isDaemon {
         if statusItem.button?.title != idleTitle {
             statusItem.button?.title = idleTitle
         }
+        statusItem.button?.toolTip = "claude-speaker (⌃⌥R rr · ⌃⌥⇧R rr full · ⌃⌥S shh)"
         statusHeader.title = "Idle — 0-token hotkeys active"
     } else {
         NSApp.terminate(nil)
