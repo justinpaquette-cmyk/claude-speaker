@@ -113,6 +113,7 @@ flush, so it fingerprints the last-handled message per session
 (~/.claude/tts-sessions/<session_id>.seen) and waits for the transcript
 to move past it — otherwise it would speak the previous turn.
 """
+from datetime import datetime
 import fcntl
 import hashlib
 import json
@@ -2311,42 +2312,137 @@ def _frontmost_bundle_id():
         return None
 
 
-def t3_focused_thread():
-    """Virtual target 't3:<thread_id>' of the most recently opened T3 Code thread, or None.
+def _parse_iso_ts(val):
+    """Parse an ISO-8601 UTC timestamp string into epoch seconds, or 0.0."""
+    if not val or not isinstance(val, str):
+        return 0.0
+    try:
+        return datetime.fromisoformat(val.replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        return 0.0
 
-    Uses `opens.openedAt` (updated immediately on sidebar click) rather than
-    `lastVisitedAt` (which T3 sets to the thread's updatedAt, so clicking an
-    older waiting thread wouldn't outrank a newer thread until you sent a message).
+
+def t3_threads_last_visited(thread_ids):
+    """Map {thread_id: lastVisitedAt epoch seconds} for the given T3 threads."""
+    ids = [tid for tid in thread_ids if tid]
+    if not ids or not os.path.exists(T3_DB):
+        return {}
+    con = None
+    try:
+        con = sqlite3.connect(f"file:{T3_DB}?mode=ro", uri=True, timeout=1.0)
+        marks = ",".join("?" for _ in ids)
+        rows = con.execute(
+            f"""
+            SELECT thread_id, json_extract(payload_json, '$.lastVisitedAt')
+            FROM orchestration_v2_projection_threads
+            WHERE thread_id IN ({marks})
+            """,
+            ids,
+        ).fetchall()
+        return {tid: _parse_iso_ts(lv) for tid, lv in rows}
+    except sqlite3.Error:
+        return {}
+    finally:
+        if con is not None:
+            try:
+                con.close()
+            except sqlite3.Error:
+                pass
+
+
+def t3_thread_visited(thread_id, completed_at):
+    """True iff T3's thread-visit-tracker has marked `thread_id` visited at or
+    after `completed_at`.
+
+    T3 Code mounts `thread-visit-tracker` ONLY on the single thread currently
+    displayed on screen, and immediately writes `lastVisitedAt >= completedAt`
+    with zero cooldown whenever a run finishes in the active thread or the user
+    clicks into an unread thread. Background threads never receive this write,
+    whereas `opens.openedAt` is cooldown-gated and goes stale when switching
+    back to a previously opened thread.
+    """
+    if not thread_id:
+        return False
+    lv = t3_threads_last_visited([thread_id]).get(thread_id, 0.0)
+    return lv > 0.0 and lv >= float(completed_at) - 0.5
+
+
+def _is_focused_on_arrival(tty, completed_at=None):
+    """True iff `tty` is the terminal/thread the user is actively looking at
+    when a turn finishes."""
+    if is_t3_target(tty):
+        if _frontmost_bundle_id() != T3_BUNDLE_ID:
+            return False
+        tid = tty[3:]
+        comp = float(completed_at) if completed_at is not None else time.time()
+        if t3_thread_visited(tid, comp):
+            return True
+        # T3's renderer commits `visit` asynchronously over WS right after a run
+        # finishes in the active thread; one brief re-check avoids flashing
+        # green on the thread you are already looking at while background
+        # threads still stay False.
+        time.sleep(0.25)
+        return t3_thread_visited(tid, comp)
+    return tty == focused_tty()
+
+
+def t3_focused_thread():
+    """Best-effort 't3:<thread_id>' of the active T3 Code thread (for hotkeys).
+
+    Uses MAX(opens.openedAt, lastVisitedAt) so switching back to a recently
+    active thread during T3's `opens.openedAt` cooldown still wins over older
+    opened threads. Hold-mode focus gating uses `t3_thread_visited()` directly
+    instead of comparing threads.
     """
     if not os.path.exists(T3_DB):
         return None
     con = None
     try:
         con = sqlite3.connect(f"file:{T3_DB}?mode=ro", uri=True, timeout=1.0)
-        row = con.execute(
+        rows = con.execute(
             """
-            SELECT thread_id
+            SELECT thread_id,
+                   json_extract(payload_json, '$.opens.openedAt'),
+                   json_extract(payload_json, '$.lastVisitedAt')
+            FROM orchestration_v2_projection_threads
+            WHERE deleted_at IS NULL AND archived_at IS NULL
+              AND json_extract(payload_json, '$.lineage.parentThreadId') IS NULL
+              AND (json_extract(payload_json, '$.opens.openedAt') IS NOT NULL
+                   OR json_extract(payload_json, '$.lastVisitedAt') IS NOT NULL)
+            ORDER BY updated_at DESC
+            LIMIT 40
+            """
+        ).fetchall()
+        # Also include top opens.openedAt rows in case an older idle thread was
+        # just opened.
+        rows += con.execute(
+            """
+            SELECT thread_id,
+                   json_extract(payload_json, '$.opens.openedAt'),
+                   json_extract(payload_json, '$.lastVisitedAt')
             FROM orchestration_v2_projection_threads
             WHERE deleted_at IS NULL AND archived_at IS NULL
               AND json_extract(payload_json, '$.lineage.parentThreadId') IS NULL
               AND json_extract(payload_json, '$.opens.openedAt') IS NOT NULL
             ORDER BY CAST(json_extract(payload_json, '$.opens.openedAt') AS INTEGER) DESC
-            LIMIT 1
+            LIMIT 10
             """
-        ).fetchone()
-        if not row:
-            row = con.execute(
-                """
-                SELECT thread_id
-                FROM orchestration_v2_projection_threads
-                WHERE deleted_at IS NULL AND archived_at IS NULL
-                  AND json_extract(payload_json, '$.lineage.parentThreadId') IS NULL
-                  AND json_extract(payload_json, '$.lastVisitedAt') IS NOT NULL
-                ORDER BY json_extract(payload_json, '$.lastVisitedAt') DESC
-                LIMIT 1
-                """
-            ).fetchone()
-        return f"t3:{row[0]}" if row and row[0] else None
+        ).fetchall()
+        best_tid = None
+        best_score = -1.0
+        for tid, opened_ms, visited_iso in rows:
+            if not tid:
+                continue
+            try:
+                opened_ts = float(opened_ms) / 1000.0 if opened_ms is not None else 0.0
+            except (TypeError, ValueError):
+                opened_ts = 0.0
+            visited_ts = _parse_iso_ts(visited_iso)
+            score = max(opened_ts, visited_ts)
+            if score > best_score:
+                best_score = score
+                best_tid = tid
+        return f"t3:{best_tid}" if best_tid else None
     except sqlite3.Error:
         return None
     finally:
@@ -2553,6 +2649,12 @@ def watch():
     # eligible to retry on. Watcher-local on purpose: a fresh watcher should
     # start out willing to try every tab again.
     paint_fails, paint_next = {}, {}
+    # Per-waiting-T3-thread last observed `lastVisitedAt` epoch. T3's
+    # thread-visit-tracker ONLY mounts on the active thread and writes
+    # `lastVisitedAt >= completed_at` immediately with zero cooldown when the
+    # user clicks an unread thread — unlike `opens.openedAt`, which is
+    # cooldown-gated and goes stale when switching back to an older thread.
+    t3_vis_seen = {}
     poll = 0
     # Before the first poll, not just every RETIRE_EVERY_POLLS-th: a reboot
     # is the case where EVERYTHING in the queue may be undeliverable, and
@@ -2599,7 +2701,7 @@ def watch():
         # focus model (and `hold`) exists. Anything held elsewhere keeps
         # its tint and waits to be clicked into, exactly as before.
         if was_calling and not calling:
-            if focus in waiting:
+            if focus in waiting and not is_t3_target(focus):
                 owed = focus
             if focus in asking:
                 ask_owed = focus
@@ -2670,7 +2772,10 @@ def watch():
             # colored tab that nothing will ever clear. (An age cutoff was
             # tried here and was wrong: real summaries routinely wait far
             # longer than a few minutes before you get back to them.)
-            owed = focus if focus in waiting else None
+            # T3 Code targets are handled via `t3_vis_seen` below instead of
+            # `focus != last_focus`, because T3's `opens.openedAt` is cooldown-
+            # gated and can point at a background thread when alt-tabbing back.
+            owed = focus if (focus in waiting and not is_t3_target(focus)) else None
             # An open question owes you a read on the same terms. This has
             # to hang off the TRANSITION, not the asking loop above, which
             # runs every poll — put it there and the question re-reads
@@ -2692,6 +2797,32 @@ def watch():
             if left and _silence_ask(left):
                 _unhear_cut(last_focus, left)
             last_focus = focus
+        # T3 Code click-to-speak: detect exact unread -> visited transitions
+        # via `lastVisitedAt >= completed_at` while T3 Code is frontmost.
+        t3_waiting = {t: q for t, q in waiting.items() if is_t3_target(t)}
+        for stale_t in list(t3_vis_seen):
+            if stale_t not in t3_waiting:
+                t3_vis_seen.pop(stale_t, None)
+        if t3_waiting:
+            lv_map = t3_threads_last_visited([t[3:] for t in t3_waiting])
+            t3_front = (_frontmost_bundle_id() == T3_BUNDLE_ID)
+            for tty, queued in t3_waiting.items():
+                req_ts = max(float(e.get("completed_at") or e.get("ts") or 0)
+                             for e in queued) - 0.5
+                lv = lv_map.get(tty[3:], 0.0)
+                prev = t3_vis_seen.get(tty)
+                if calling:
+                    t3_vis_seen[tty] = lv
+                elif not t3_front:
+                    t3_vis_seen.setdefault(tty, lv)
+                else:
+                    t3_vis_seen[tty] = lv
+                    max_ts = max(float(e.get("ts") or 0) for e in queued)
+                    if lv >= req_ts and (
+                        (prev is not None and prev < req_ts)
+                        or (prev is None and (now - max_ts) <= 15)
+                    ):
+                        owed = tty
         if owed and owed in waiting and active_say_pid() is None and not calling:
             ready = [e for e in waiting[owed]
                      if resolve_setting(e.get("session"), "focus_speak",
@@ -3073,7 +3204,8 @@ def drain():
             badge(None)
 
 
-def deliver_text(session_id, text, project, name=None, tty=None, term=""):
+def deliver_text(session_id, text, project, name=None, tty=None, term="",
+                 completed_at=None):
     """Deliver one assistant turn through the full claude-speaker policy:
     mode/cap/sanitize, call silence, focus/hold gating, mutex, chime, notify,
     menu-bar badge, and tab tint."""
@@ -3098,11 +3230,14 @@ def deliver_text(session_id, text, project, name=None, tty=None, term=""):
         # silence (even the chime would bleed into a meeting); the summary
         # waits in the queue, colors the tab, and reads out when the
         # terminal is focused (or on /spoken-recap).
-        enqueue({"ts": int(time.time()), "project": project,
-                 "session": session_id, "text": spoken, "spoken": False,
-                 "held": "call", "tty": tty, "term": term,
-                 "color": ("#%02x%02x%02x" % rgb) if rgb else "off",
-                 "name": display_name})
+        held_entry = {"ts": int(time.time()), "project": project,
+                      "session": session_id, "text": spoken, "spoken": False,
+                      "held": "call", "tty": tty, "term": term,
+                      "color": ("#%02x%02x%02x" % rgb) if rgb else "off",
+                      "name": display_name}
+        if completed_at is not None:
+            held_entry["completed_at"] = completed_at
+        enqueue(held_entry)
         notify(display_name, spoken, session_id, subtitle=sub)
         spawn_watch()
         return
@@ -3119,7 +3254,7 @@ def deliver_text(session_id, text, project, name=None, tty=None, term=""):
     focused_here = (
         busy_pid is None and tty is not None and collision == "hold"
         and resolve_setting(session_id, "focus_speak", ("on", "off"), "on") == "on"
-        and tty == focused_tty())
+        and _is_focused_on_arrival(tty, completed_at=completed_at))
     # The terminal is carried on the entry so a later readout (the
     # follow-mode drainer, or a focus read) tints the terminal the
     # summary CAME from, not whichever one is doing the speaking.
@@ -3130,6 +3265,8 @@ def deliver_text(session_id, text, project, name=None, tty=None, term=""):
              "tty": tty, "term": term,
              "color": ("#%02x%02x%02x" % rgb) if rgb else "off",
              "raise": resolve_raise(session_id)}
+    if completed_at is not None:
+        entry["completed_at"] = completed_at
     if collision == "follow":
         entry["follow"] = True
     enqueue(entry)
@@ -3239,6 +3376,7 @@ if __name__ == "__main__":
                     name=p.get("name"),
                     tty=p.get("tty"),
                     term=p.get("term") or "",
+                    completed_at=p.get("completed_at"),
                 )
         elif "--callguard" in sys.argv:
             guarded = _arg("--callguard")

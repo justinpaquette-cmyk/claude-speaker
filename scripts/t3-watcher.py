@@ -346,6 +346,7 @@ def scan_once(db_path, seen_runs, seen_user_msgs):
                 "name": (title or project).strip(),
                 "tty": f"t3:{thread_id}",
                 "term": "T3Code",
+                "completed_at": comp_ts,
             })
             delivered += 1
     except sqlite3.Error as exc:
