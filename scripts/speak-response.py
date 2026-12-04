@@ -450,6 +450,21 @@ def resolve_rate(session_id):
     return None
 
 
+def pronounce_for_say(text):
+    """Fix macOS `say` pronunciation traps right before speaking without
+    altering stored queue text.
+
+    Apple's US-English text normalizer expands `PR` to "Puerto Rico" in
+    address-like contexts (notably `<word> PR <5-digit number>`, e.g.
+    `normandy PR 61993` after `#` is stripped, or `<word>, PR`). Splitting
+    `PR` into `P R` breaks the postal-code heuristic and synthesizes
+    identically to "pee ar" across Siri and standard macOS voices.
+    """
+    text = re.sub(r"\bPR(?=\d)", "P R ", text)
+    text = re.sub(r"\bPR\b", "P R", text)
+    return text
+
+
 def say_argv(session_id, text):
     """Full `say` argv for one utterance: voice/rate flags before the text,
     exactly as every call site used to hardcode `["/usr/bin/say", text]`."""
@@ -460,7 +475,7 @@ def say_argv(session_id, text):
     rate = resolve_rate(session_id)
     if rate:
         argv += ["-r", str(rate)]
-    argv.append(text)
+    argv.append(pronounce_for_say(text))
     return argv
 
 

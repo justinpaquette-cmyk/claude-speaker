@@ -175,6 +175,14 @@ def resolve_rate(session):
     return None
 
 
+def pronounce_for_say(text):
+    """Duplicate of speak-response.py's pronounce_for_say() — prevents macOS
+    `say` from expanding `PR` to "Puerto Rico" (e.g. `normandy PR 61993`)."""
+    text = re.sub(r"\bPR(?=\d)", "P R ", text)
+    text = re.sub(r"\bPR\b", "P R", text)
+    return text
+
+
 def speak(text, session=None):
     argv = ["/usr/bin/say"]
     voice = resolve_voice(session)
@@ -183,7 +191,7 @@ def speak(text, session=None):
     rate = resolve_rate(session)
     if rate:
         argv += ["-r", str(rate)]
-    argv.append(text)
+    argv.append(pronounce_for_say(text))
     proc = subprocess.Popen(argv,
                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                             start_new_session=True)
